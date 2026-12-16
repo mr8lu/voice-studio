@@ -16,6 +16,7 @@ Release versions are governed by the root `VERSION` file.
 
 ### Bug Fixes
 
+- *(engine)* Decode reference audio via soundfile to avoid libtorchcodec FFmpeg failure (`aa1b372`)
 - *(security)* Upgrade torch and filelock, harden SPA path containment, and bump to v0.3.1 (`297db44`)
 - Prevent zeroed UI states on reconnect, prioritize running jobs, and accelerate MPS RL-LoRA (`23bd317`)
 - Wrap pinyin token batch in RL-LoRA step and add steps slider + input (`3d146e8`)
@@ -23,4 +24,5 @@ Release versions are governed by the root `VERSION` file.
 
 ### Testing & Quality
 
+- *(release)* Generate CHANGELOG.md for v0.3.1 (`389cc21`)
 - *(release)* Generate CHANGELOG.md for v0.3.0 (`20e6648`)
