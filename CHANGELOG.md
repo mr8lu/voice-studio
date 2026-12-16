@@ -4,7 +4,7 @@
 All notable changes to Voice Studio (`voice-monologue`) are documented in this file.
 Release versions are governed by the root `VERSION` file.
 
-## [0.3.0] - 2026-12-16
+## [0.3.1] - 2026-12-16
 
 ### Features
 
@@ -16,6 +16,11 @@ Release versions are governed by the root `VERSION` file.
 
 ### Bug Fixes
 
+- *(security)* Upgrade torch and filelock, harden SPA path containment, and bump to v0.3.1 (`297db44`)
 - Prevent zeroed UI states on reconnect, prioritize running jobs, and accelerate MPS RL-LoRA (`23bd317`)
 - Wrap pinyin token batch in RL-LoRA step and add steps slider + input (`3d146e8`)
 - Fix status lock contention during LoRA training and enforce 12.5s clip length guardrails (`5cb35d8`)
+
+### Testing & Quality
+
+- *(release)* Generate CHANGELOG.md for v0.3.0 (`20e6648`)
