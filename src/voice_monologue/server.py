@@ -29,6 +29,7 @@ from .engine import (
     PROJECT_ROOT,
     EditRegion,
     VoiceEngine,
+    get_version,
     validate_reference_duration,
 )
 from .hardware_limits import HardwareLimits, get_hardware_limits
@@ -333,7 +334,7 @@ def create_app(
             jobs.stop()
             voice_engine.unload()
 
-    app = FastAPI(title="Voice Studio", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Voice Studio", version=get_version(), lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -359,6 +360,7 @@ def create_app(
         hw = get_hw_limits()
         return {
             "status": "ok",
+            "version": get_version(),
             "engine": voice_engine.status(),
             "speech": run_speech_status(),
             "hardware": hw.to_dict(),

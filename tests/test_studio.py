@@ -1081,5 +1081,295 @@ def test_job_ordering_cancellation_and_fp16_lora_stability() -> None:
         mgr.stop()
 
 
+def test_version_file_sync_and_docs_hygiene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import tomllib
+
+    import voice_monologue
+    from voice_monologue import engine as engine_mod
+
+    repo_root = engine_mod.PROJECT_ROOT
+    version_file = repo_root / "VERSION"
+    assert version_file.is_file()
+    canonical_version = version_file.read_text(encoding="utf-8").strip()
+    assert canonical_version and not canonical_version.startswith("v")
+
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == canonical_version
+
+    pkg_json = json.loads((repo_root / "frontend" / "package.json").read_text(encoding="utf-8"))
+    assert pkg_json["version"] == canonical_version
+
+    assert voice_monologue.__version__ == canonical_version
+    assert voice_monologue.get_version() == canonical_version
+
+    # Verify v-prefix stripping on custom VERSION files
+    custom_ver = tmp_path / "VERSION"
+    custom_ver.write_text("v1.2.3\n", encoding="utf-8")
+    monkeypatch.setattr(engine_mod, "VERSION_FILE", custom_ver)
+    assert engine_mod.get_version() == "1.2.3"
+    monkeypatch.undo()
+
+    # Verify /api/health returns canonical version
+    store = StudioStore(data_dir=tmp_path / "ver_data", bootstrap=False)
+    app = create_app(store=store, engine=FakeVoiceEngine())
+    with TestClient(app) as client:
+        res = client.get("/api/health")
+        assert res.status_code == 200
+        assert res.json()["version"] == canonical_version
+
+    # Verify required documentation & auto-generated CHANGELOG exist without em dashes
+    for rel_doc in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "docs/QUICKSTART.md", "docs/TUTORIALS.md"):
+        doc_path = repo_root / rel_doc
+        assert doc_path.is_file(), f"Missing documentation file: {rel_doc}"
+        text = doc_path.read_text(encoding="utf-8")
+        assert "\u2014" not in text, f"Found forbidden em dash in {rel_doc}"
+
+
+def test_exact_boundary_invariants_for_hardware_validation_and_lora(tmp_path: Path) -> None:
+    import torch
+    from torch import nn
+
+    from voice_monologue.engine import validate_reference_duration
+    from voice_monologue.hardware_limits import compute_hardware_limits
+    from voice_monologue.lora import LoRALinear
+    from voice_monologue.speech_native import partition_speech_clips
+
+    base_kwargs = {
+        "os_name": "Darwin",
+        "os_version": "26.0",
+        "arch": "arm64",
+        "chip": "Apple M5",
+        "cpu_cores": 10,
+        "memory_kind": "unified",
+    }
+    assert compute_hardware_limits(accelerator="mps", memory_gb=10.0, **base_kwargs).tier == "compact"
+    assert compute_hardware_limits(accelerator="mps", memory_gb=10.1, **base_kwargs).tier == "standard"
+    assert compute_hardware_limits(accelerator="mps", memory_gb=20.0, **base_kwargs).tier == "standard"
+    assert compute_hardware_limits(accelerator="mps", memory_gb=20.1, **base_kwargs).tier == "pro"
+    assert compute_hardware_limits(accelerator="mps", memory_gb=36.0, **base_kwargs).tier == "pro"
+    assert compute_hardware_limits(accelerator="mps", memory_gb=36.1, **base_kwargs).tier == "ultra"
+
+    assert compute_hardware_limits(accelerator="cuda", memory_gb=7.9, **base_kwargs).tier == "compact"
+    assert compute_hardware_limits(accelerator="cuda", memory_gb=8.0, **base_kwargs).tier == "standard"
+    assert compute_hardware_limits(accelerator="cuda", memory_gb=16.0, **base_kwargs).tier == "standard"
+    assert compute_hardware_limits(accelerator="cuda", memory_gb=16.1, **base_kwargs).tier == "ultra"
+
+    assert compute_hardware_limits(accelerator="cpu", memory_gb=8.0, **base_kwargs).max_safe_ref_sec == 12.0
+    assert compute_hardware_limits(accelerator="cpu", memory_gb=8.1, **base_kwargs).max_safe_ref_sec == 15.0
+    assert compute_hardware_limits(accelerator="cpu", memory_gb=20.0, **base_kwargs).max_safe_ref_sec == 15.0
+    assert compute_hardware_limits(accelerator="cpu", memory_gb=20.1, **base_kwargs).max_safe_ref_sec > 15.0
+
+    overridden = compute_hardware_limits(
+        accelerator="mps",
+        memory_gb=16.0,
+        max_ref_override=14.5,
+        **base_kwargs,
+    )
+    assert overridden.max_safe_ref_sec == 14.5
+
+    # Exact sub-limit clip boundary: <= 12.5s returns [] (untouched), > 12.5s splits into 2 non-overlapping clips
+    segs = [
+        {"text": "First", "start_sec": 0.0, "end_sec": 6.0},
+        {"text": "sentence.", "start_sec": 6.0, "end_sec": 6.32},
+        {"text": "Second", "start_sec": 6.40, "end_sec": 12.0},
+        {"text": "part.", "start_sec": 12.0, "end_sec": 12.5},
+    ]
+    exact_clips = partition_speech_clips(segs, 12.5, sub_limit_sec=12.5)
+    assert exact_clips == []
+
+    over_clips = partition_speech_clips(segs, 12.6, sub_limit_sec=12.5)
+    assert len(over_clips) == 2
+    assert 6.32 < over_clips[1]["start_sec"] < 6.40
+    assert sum(1 for c in over_clips if c["is_primary"]) == 1
+    for c in over_clips:
+        assert c["duration_sec"] == round(c["end_sec"] - c["start_sec"], 3)
+        assert c["end_sec"] <= 12.6
+
+    # Remainder lookahead avoids stranding a < 3.0s unpunctuated tail by choosing an earlier clean split
+    lookahead_segs = [
+        {"text": "First.", "start_sec": 0.2, "end_sec": 5.5},
+        {"text": "Second.", "start_sec": 5.6, "end_sec": 9.2},
+        {"text": "tail", "start_sec": 9.5, "end_sec": 11.5},
+    ]
+    balanced = partition_speech_clips(lookahead_segs, 13.5, sub_limit_sec=12.5, min_clip_sec=3.0)
+    assert len(balanced) == 2
+    assert balanced[0]["start_sec"] < 0.2
+    assert balanced[0]["text"] == "First."
+    assert balanced[1]["text"] == "Second. tail"
+
+    # Trailing micro-remainder coalesces cleanly rather than stranding a < 1.8s fragment
+    trailing_segs = [
+        {"text": "Alpha.", "start_sec": 0.0, "end_sec": 6.2},
+        {"text": "Beta", "start_sec": 6.5, "end_sec": 13.0},
+        {"text": "end.", "start_sec": 13.1, "end_sec": 13.8},
+    ]
+    coalesced = partition_speech_clips(trailing_segs, 14.0, sub_limit_sec=12.5, min_clip_sec=1.8)
+    assert len(coalesced) == 2
+    assert all(c["duration_sec"] >= 1.8 for c in coalesced)
+
+    # Fallback splitter when no word timestamps are available marks exactly one primary clip
+    fb_clips = partition_speech_clips(
+        [],
+        20.0,
+        sub_limit_sec=12.5,
+        full_text="One steady sentence leads the way. Another clear thought follows right behind.",
+    )
+    assert len(fb_clips) >= 2
+    assert sum(1 for c in fb_clips if c["is_primary"]) == 1
+
+    # Waveform peak duration & sparse-sample bin handling (num_bins > total_samples)
+    wav_1p5 = tmp_path / "wave_1p5.wav"
+    _write_wav(wav_1p5, duration_sec=1.5)
+    peaks_1p5 = compute_waveform_peaks(wav_1p5, num_bins=64)
+    assert peaks_1p5["duration_sec"] == pytest.approx(1.5, abs=0.01)
+
+    tiny_wav = tmp_path / "tiny_20samples.wav"
+    sf.write(str(tiny_wav), np.full(20, 0.5, dtype=np.float32), 24000, subtype="PCM_16")
+    tiny_peaks = compute_waveform_peaks(tiny_wav, num_bins=80)
+    assert tiny_peaks["peaks"][0] == pytest.approx(1.0, abs=0.02)
+    assert sum(1 for p in tiny_peaks["peaks"] if p > 0.9) >= 20
+
+    # Reference duration validation exact boundary + zero-frame rejection
+    zero_wav = tmp_path / "zero.wav"
+    sf.write(str(zero_wav), np.zeros(0, dtype=np.float32), 24000, subtype="PCM_16")
+    with pytest.raises(ValueError, match="zero duration"):
+        validate_reference_duration(zero_wav, max_sec=10.0)
+
+    wav_2s = tmp_path / "exact_2s.wav"
+    _write_wav(wav_2s, duration_sec=2.0)
+    assert validate_reference_duration(wav_2s, max_sec=2.0) == pytest.approx(2.0, abs=0.02)
+    with pytest.raises(ValueError, match="too long"):
+        validate_reference_duration(wav_2s, max_sec=1.95)
+
+    # EditRegion exact boundary validation
+    with pytest.raises(ValueError, match="must be greater"):
+        validate_edit_regions([EditRegion(start_sec=1.0, end_sec=1.0)], 2.0)
+    assert len(validate_edit_regions([EditRegion(start_sec=0.5, end_sec=2.0)], 2.0)) == 1
+    with pytest.raises(ValueError, match="exceeds"):
+        validate_edit_regions([EditRegion(start_sec=0.5, end_sec=2.10)], 2.0)
+
+    # LoRALinear scaling math (alpha / rank) and scale == 0 bypass
+    base_lin = nn.Linear(4, 4, bias=False)
+    with torch.no_grad():
+        base_lin.weight.zero_()
+    lora_lin = LoRALinear(base_lin, rank=2, alpha=6.0, dropout=0.0, scale=1.0)
+    with torch.no_grad():
+        lora_lin.lora_A.fill_(1.0)
+        lora_lin.lora_B.fill_(1.0)
+    x = torch.ones(1, 4, dtype=torch.float32)
+    # x @ A^T -> [4, 4] (rank=2 => [1, 2] of 4.0); @ B^T -> [1, 4] of 8.0; * (alpha/rank = 3.0) => 24.0
+    y = lora_lin(x)
+    assert torch.allclose(y, torch.full((1, 4), 24.0))
+    lora_lin.scale = 0.0
+    assert torch.allclose(lora_lin(x), torch.zeros((1, 4)))
+
+    # inject_lora freezes base weights while leaving LoRA matrices trainable
+    class _ToyAttn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.to_q = nn.Linear(4, 4)
+            self.ff = nn.Linear(4, 4)
+
+    toy = _ToyAttn()
+    inject_lora(toy, rank=2, alpha=4.0)
+    for pname, param in toy.named_parameters():
+        if "lora_" in pname:
+            assert param.requires_grad is True
+        else:
+            assert param.requires_grad is False
+
+    # split_voice_into_clips marks voice enhanced=True, preserves exact snippet window bounds, and drops micro-fragments
+    split_store = StudioStore(data_dir=tmp_path / "split_mut_store", bootstrap=False)
+    long_wav = tmp_path / "long_15s.wav"
+    sr_long = 24000
+    t_long = np.linspace(0.0, 15.0, int(15.0 * sr_long), endpoint=False, dtype=np.float32)
+    samples_long = (0.2 * np.sin(2.0 * np.pi * 220.0 * t_long)).astype(np.float32)
+    # Insert 0.8s of digital silence at the start of the secondary snippet [6.6, 12.0]
+    samples_long[int(6.6 * sr_long) : int(7.4 * sr_long)] = 0.0
+    sf.write(str(long_wav), samples_long, sr_long, subtype="PCM_16")
+    created_v = split_store.create_voice_from_file(
+        name="SplitCheck",
+        ref_text="Full transcript",
+        source_audio_path=long_wav,
+    )
+    updated_v, added_snips = split_store.split_voice_into_clips(
+        created_v["id"],
+        [
+            {"start_sec": 0.0, "end_sec": 6.5, "text": "Primary clean clip.", "is_primary": True},
+            {"start_sec": 6.6, "end_sec": 12.0, "text": "Secondary clean clip.", "is_primary": False},
+            {"start_sec": 12.1, "end_sec": 12.4, "text": "Too tiny.", "is_primary": False},
+        ],
+        apply_dsp=False,
+    )
+    assert updated_v["enhanced"] is True
+    assert len(added_snips) == 1
+    assert added_snips[0]["text"] == "Secondary clean clip."
+    assert added_snips[0]["duration_sec"] == pytest.approx(5.4, abs=0.05)
+
+    # JobManager.cancel_job distinguishes running jobs from already-completed jobs
+    import threading
+
+    from voice_monologue.server import JobManager
+
+    run_gate = threading.Event()
+    run_started = threading.Event()
+    jm = JobManager(VoiceEngine(idle_timeout_seconds=0.0))
+    try:
+        done_job = jm.submit("generate", {}, lambda _cb: {"done": True})
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            cur = jm.get_job(done_job["id"])
+            if cur and cur["status"] == "completed":
+                break
+            time.sleep(0.02)
+        completed_after_cancel = jm.cancel_job(done_job["id"])
+        assert completed_after_cancel is not None
+        assert completed_after_cancel["status"] == "completed"
+        assert completed_after_cancel["message"] == "Completed"
+
+        running_job = jm.submit("lora_train", {}, lambda _cb: (run_started.set(), run_gate.wait(2.0)))
+        assert run_started.wait(1.0)
+        cancelling = jm.cancel_job(running_job["id"])
+        assert cancelling is not None
+        assert cancelling["message"] == "Cancelling after current step..."
+    finally:
+        run_gate.set()
+        jm.stop()
+
+
+def test_mutation_sandbox_excludes_all_personal_audio(tmp_path: Path) -> None:
+    import importlib.util
+    import sys
+
+    from voice_monologue.engine import PROJECT_ROOT
+
+    script_path = PROJECT_ROOT / "scripts" / "run_mutation_tests.py"
+    if not script_path.is_file():
+        return
+    spec = importlib.util.spec_from_file_location("run_mutation_tests", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    sandbox = tmp_path / "sandbox"
+    mod.prepare_clean_sandbox(sandbox)
+    assert not (sandbox / "my_voice.wav").exists()
+    assert not (sandbox / "studio_data").exists()
+    assert list(sandbox.rglob("*.wav")) == []
+
+    # Injecting a forbidden wav into the sandbox must immediately trigger the privacy guard
+    rogue = sandbox / "my_voice.wav"
+    rogue.write_bytes(b"RIFF")
+    with pytest.raises(RuntimeError, match="Forbidden audio"):
+        mod.assert_no_personal_audio_in_sandbox(sandbox)
+
+
+
+
 
 

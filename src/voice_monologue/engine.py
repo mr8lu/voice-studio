@@ -8,6 +8,8 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,23 @@ from .hardware_limits import HardwareLimits, get_hardware_limits
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+VERSION_FILE = PROJECT_ROOT / "VERSION"
 DEFAULT_REF_FILE = PROJECT_ROOT / "my_voice.wav"
+
+
+def get_version() -> str:
+    """Return the release version from the root VERSION file or installed package metadata."""
+    try:
+        if VERSION_FILE.is_file():
+            raw = VERSION_FILE.read_text(encoding="utf-8").strip()
+            if raw:
+                return raw.removeprefix("v")
+    except OSError:
+        pass
+    try:
+        return pkg_version("voice-monologue")
+    except PackageNotFoundError:
+        return "0.3.0"
 DEFAULT_REF_TEXT = (
     "You notice the quiet details first, before anyone speaks. "
     "Then you see where shortcuts weaken the whole thing, "

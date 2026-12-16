@@ -254,7 +254,154 @@ summary:focus-visible {
   margin-top: auto;
   display: flex;
   flex-direction: column;
+  gap: 8px;
+}
+
+.sys-prefs-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+}
+
+.sys-prefs-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.14s ease;
+}
+
+.sys-prefs-toggle:hover {
+  background: var(--bg-surface-subtle);
+}
+
+.sys-prefs-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sys-prefs-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sys-prefs-indicator {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.sys-prefs-indicator.loaded {
+  background: var(--success-text);
+}
+
+.sys-prefs-indicator.busy {
+  background: var(--region-border);
+}
+
+.sys-prefs-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sys-prefs-version {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.sys-prefs-chevron {
+  color: var(--text-muted);
+  transition: transform 0.16s ease;
+  transform: rotate(-90deg);
+}
+
+.sys-prefs-chevron.open {
+  transform: rotate(0deg);
+}
+
+.sys-prefs-panel {
+  border-top: 1px solid var(--border-subtle);
+  padding: 11px 12px 12px;
+  display: flex;
+  flex-direction: column;
   gap: 10px;
+  font-size: 12px;
+}
+
+.sys-prefs-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sys-prefs-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.sys-prefs-divider {
+  height: 1px;
+  background: var(--border-subtle);
+}
+
+.theme-segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.theme-segmented button {
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  font-weight: 550;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.theme-segmented button:hover {
+  color: var(--text-primary);
+}
+
+.theme-segmented button.active {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: var(--shadow-xs);
 }
 
 .engine-card {

@@ -1,126 +1,144 @@
-# Voice Studio (Local F5-TTS)
+# Voice Studio (`voice-monologue`)
 
-A lightweight, privacy-first local voice cloning studio built on [F5-TTS](https://github.com/SWivid/F5-TTS). Capture reusable voice profiles with automatic macOS on-device transcription, train personal LoRA adapters with hardware-aware defaults, synthesize multi-part scripts, and enhance individual words or phrases directly on a waveform - with zero cloud uploads and 0 MB idle model memory.
+A privacy-first, local neural voice cloning and speech editing studio powered by [F5-TTS](https://github.com/SWivid/F5-TTS). Capture reusable voice profiles with sub-second on-device macOS transcription, auto-partition long recordings into multi-clip training banks, fine-tune personal RL-LoRA attention adapters on Apple Silicon or CUDA, direct multi-part scripts, and repair individual spoken words on a HiDPI waveform - with zero cloud uploads and `0 MB` idle model RAM.
 
-## Key Features
+- **Quickstart (3 min setup)**: [`docs/QUICKSTART.md`](docs/QUICKSTART.md)
+- **Step-by-Step Tutorials**: [`docs/TUTORIALS.md`](docs/TUTORIALS.md)
+- **Contributing & Release Workflow**: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- **Release History**: [`CHANGELOG.md`](CHANGELOG.md) (governed by [`VERSION`](VERSION))
 
-- **Streamlined Voice Onboarding (`Upload/Record -> Config/Defaults -> Queue Train`)**:
-  - Record 16-bit PCM WAV clips in the browser or drag-and-drop iOS Voice Memos (`.m4a`, `.caf`, `.aac`) and standard audio files (`.wav`, `.mp3`, `.flac`, `.ogg`, `.aiff`), auto-normalized to 24 kHz mono WAV via native macOS `afconvert` (or `ffmpeg` fallback).
-  - **Native macOS SpeechAnalyzer Auto-Transcription & Multi-Clip Splitting**: Automatically transcribes dropped or recorded voice clips in sub-second time using Apple's on-device `SpeechAnalyzer` / `SpeechTranscriber` Swift bridge. Recordings at or below the safe snippet limit (`<= 12.5s`) stay 100% intact as-is; longer recordings automatically split along natural sentence pauses into a primary reference clip plus multiple clean training snippets attached directly onto the voice (while preserving a backup of the full original recording).
-  - **RL Advantage-Weighted Flow LoRA (`RL-LoRA`)**: Trains personal DiT attention adapters across all clips on a voice using paired reference-policy comparison against the frozen base F5-TTS model, acoustic + cosine velocity-alignment reward shaping, UCB1 multi-clip bandit scheduling, EMA baseline advantage weighting, and KL trust-region regularization.
-- **Dynamic Hardware & OS Safety Limits**:
-  - Automatically detects your OS, Apple Silicon chip / GPU, accelerator (`mps`, `cuda`, `cpu`), and unified RAM or VRAM at runtime (`hardware_limits.py`) to compute safe reference audio limits, word-edit limits, and LoRA step caps - preventing DiT attention memory exhaustion and laptop OOM crashes on long clips.
-- **Enhance Words & Phrases (Word-Level Fine-Tuning)**:
-  - Tap auto-detected spoken word chips (or drag across the HiDPI canvas waveform) to isolate a single word or phrase, adjust pronunciation or wording, and queue F5-TTS masked speech infilling while leaving surrounding audio untouched. Includes side-by-side revision history.
-- **Script Studio & Quick Generate**:
-  - Organize multi-part monologues, generate or re-roll individual lines, jump straight into **Enhance Words** for any take, and stitch a master WAV with configurable pauses.
-- **Apple HIG Minimalistic UI**:
-  - Calm, high-contrast Light and Dark appearances adhering to Apple Human Interface Guidelines and WCAG AA/AAA (Section 508) contrast standards.
-- **Strict Media Privacy**:
-  - All recordings, voice samples, backups, LoRA weights, generated WAVs, and `studio_data/` are excluded via `.gitignore` so personal voice data is never committed to Git.
+---
+
+## Highlights
+
+- **Streamlined Voice Onboarding (`Capture -> Config -> Train`)**:
+  - Record 16-bit PCM WAV directly in the browser or drop iOS Voice Memos (`.m4a`, `.caf`, `.aac`) and standard audio formats (`.wav`, `.mp3`, `.flac`, `.ogg`, `.aiff`), normalized automatically to 24 kHz mono WAV via native macOS `afconvert` (or `ffmpeg` fallback).
+  - **Native macOS `SpeechAnalyzer` Auto-Transcription & Multi-Clip Splitting**: Sub-limit clips (`<= 12.5s`) stay 100% intact as-is. Longer recordings automatically split along natural sentence boundaries into a primary reference clip plus clean training snippets on the voice profile, keeping a lossless `*_orig.wav` backup.
+- **RL Advantage-Weighted Flow LoRA (`RL-LoRA`)**:
+  - Adapts DiT attention projections (`to_q`, `to_k`, `to_v`, `to_out.0`) across every clip on a voice using paired reference-policy evaluation against frozen base F5-TTS, acoustic + cosine velocity-alignment rewards, UCB1 multi-clip bandit sampling, and KL trust-region regularization.
+  - Accelerated on Apple Silicon (`mps`) and NVIDIA (`cuda`) via hybrid `float32` master LoRA parameters + `bfloat16` autocast and precomputed text token tensors (~2.5 - 3.5 min for 60 steps on M-series 16 GB).
+- **Dynamic Hardware & OS Guardrails**:
+  - Detects your OS, chip, accelerator (`mps`, `cuda`, `cpu`), and unified RAM / VRAM at runtime (`hardware_limits.py`) to calibrate safe reference caps, word-edit limits, and LoRA step bounds automatically.
+- **Surgical Word & Phrase Infilling (`Enhance Words`)**:
+  - Tap spoken word chips aligned by Apple `SpeechAnalyzer` (or drag across the canvas waveform) to re-synthesize a single word or phrase in place while leaving surrounding audio untouched.
+- **Script Studio & Lossless Mastering**:
+  - Direct multi-part monologues line-by-line, audition multiple takes per line, and stitch a master 24 kHz WAV with configurable breath pauses.
+- **Apple HIG Minimalistic Interface & Collapsible System Preferences**:
+  - High-contrast **Light** and **Dark** appearances meeting WCAG AA/AAA (Section 508) standards, resilient auto-reconnect on server restarts, live job elapsed timers with cooperative cancellation, and a collapsible **System Preferences** (`Verbose` telemetry + release version `v0.3.0`) sidebar drawer.
+- **Zero Voice Leakage by Design**:
+  - Personal recordings (`my_voice.wav`, `*.wav`, `*.m4a`), LoRA weights (`*.pt`), and `studio_data/` are gitignored and excluded from all test and mutation sandboxes.
+
+---
 
 ## Prerequisites
 
-- **OS**: macOS (Apple Silicon MPS recommended; macOS 26+ enables native `SpeechAnalyzer` auto-transcription via `swiftc`) or Linux
-- **Xcode Command Line Tools** (macOS, for `swiftc` and `afconvert`): `xcode-select --install`
-- **Python**: 3.11+
-- **[uv](https://docs.astral.sh/uv/)**: Python package and virtual environment manager (`brew install uv`)
-- **Node.js**: 20+ and `npm` (for building the React/TypeScript frontend)
-- **ffmpeg** (optional on macOS; recommended on Linux): Fallback decoder for compressed audio formats
+| Requirement | Details |
+| :--- | :--- |
+| **OS** | macOS (Apple Silicon `mps` recommended; macOS 26+ enables native `SpeechAnalyzer` STT) or Linux (`cuda` / `cpu`) |
+| **Xcode Command Line Tools** | macOS only, for `swiftc` and `afconvert`: `xcode-select --install` |
+| **Python** | `3.11+` |
+| **[`uv`](https://docs.astral.sh/uv/)** | Required Python environment and package manager (`brew install uv`) |
+| **Node.js & `npm`** | `20+` (for building the React 19 + TypeScript frontend bundle) |
+| **`ffmpeg`** | Optional on macOS; recommended on Linux (`brew install ffmpeg` / `apt install ffmpeg`) |
+
+---
 
 ## Quick Start
 
-### 1. Install Backend Dependencies
-
 ```bash
+# 1. Install locked Python dependencies into .venv
 uv sync
-```
 
-### 2. Build the Frontend UI
+# 2. Install & build the production frontend bundle
+npm --prefix frontend install
+npm --prefix frontend run build
 
-```bash
-cd frontend
-npm install
-npm run build
-cd ..
-```
-
-### 3. Launch Voice Studio
-
-```bash
+# 3. Launch Voice Studio
 uv run voice-studio
 ```
 
 Open **http://127.0.0.1:8765** in your browser.
 
-> Note: On first use of native Speech-to-Text on macOS, Voice Studio compiles and caches the lightweight Swift helper binary under `~/.cache/voice-monologue/bin/`.
+> First-time macOS note: On the first transcription call, Voice Studio compiles and caches the lightweight `apple_transcribe` Swift binary under `~/.cache/voice-monologue/bin/`.
 
-## CLI Options & Environment Variables
+For a guided walkthrough of your first voice clone, multi-clip RL-LoRA adapter, Script Studio project, and word-level edit, read:
+- **[Quickstart Guide (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)**
+- **[Tutorials & Studio Workflows (`docs/TUTORIALS.md`)](docs/TUTORIALS.md)**
+
+---
+
+## CLI Reference & Environment Configuration
 
 ```bash
-# Custom host/port or idle auto-unload timeout (in seconds, 0 disables auto-unload)
+# Launch web studio on custom host/port or customize idle model unload timeout (0 disables)
 uv run voice-studio --host 127.0.0.1 --port 8765 --idle-unload 300
+
+# Check release version (sourced from root VERSION file)
+uv run voice-studio --version
+
+# Direct single-clip CLI synthesis
+uv run voice-monologue "Speak clearly and let the room breathe." 
+  --ref-file path/to/ref.wav 
+  --ref-text "Exact transcript of the reference clip." 
+  --nfe-step 32 
+  -o output.wav
 ```
 
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
-| `VOICE_STUDIO_DATA_DIR` | `./studio_data` | Local directory for voice library, takes, projects, and metadata JSON |
-| `VOICE_STUDIO_IDLE_UNLOAD_SECONDS` | `300` | Automatically unload F5-TTS weights from RAM/VRAM after idle period |
+| `VOICE_STUDIO_DATA_DIR` | `./studio_data` | Directory for local voice profiles, snippets, LoRA adapters, takes, and projects |
+| `VOICE_STUDIO_IDLE_UNLOAD_SECONDS` | `300` | Unload F5-TTS weights from RAM/VRAM after idle period (`0` keeps loaded) |
 | `VOICE_STUDIO_DEVICE` | `auto` | Force `mps`, `cuda`, `cpu`, or leave `auto` |
-| `VOICE_STUDIO_MODEL` | `F5TTS_v1_Base` | F5-TTS checkpoint identifier |
-| `VOICE_STUDIO_MAX_REF_SECONDS` | *(dynamic)* | Optional override for the hardware-detected max reference clip duration |
+| `VOICE_STUDIO_MODEL` | `F5TTS_v1_Base` | F5-TTS model checkpoint name |
+| `VOICE_STUDIO_MAX_REF_SECONDS` | *(dynamic)* | Override hardware-calibrated maximum reference clip duration |
 
-### Batch Monologue CLI
+---
 
-```bash
-uv run voice-monologue
-```
-
-## Development
-
-### Backend + Hot-Reload Frontend
-
-Run the FastAPI backend in one terminal:
+## Verification, Linting & Mutation Testing
 
 ```bash
-uv run voice-studio --reload
+# Python lint check
+uv run ruff check src/ tests/ scripts/
+
+# Unit & FastAPI integration suite
+uv run pytest -q
+
+# Frontend TypeScript check & production build
+npm --prefix frontend run build
+
+# Isolated AST mutation testing (runs in an ephemeral temp sandbox with zero audio files)
+uv run python scripts/run_mutation_tests.py
+
+# Regenerate CHANGELOG.md from VERSION + git commit log
+uv run python scripts/generate_changelog.py
 ```
 
-Run the Vite dev server (proxies `/api` to `127.0.0.1:8765`) in another terminal:
+---
 
-```bash
-cd frontend
-npm run dev
-```
-
-### Running Tests & Checks
-
-```bash
-# Backend unit & API tests
-uv run pytest
-
-# Backend lint
-uv run ruff check src tests
-
-# Frontend type-check & production build
-cd frontend && npm run build
-```
-
-## Repository Structure
+## Repository Layout
 
 ```text
+VERSION                              # Canonical release version (e.g. 0.3.0)
+CHANGELOG.md                         # Auto-generated release history (via scripts/generate_changelog.py)
+CONTRIBUTING.md                      # Architecture, privacy rules, mutation tests, release guide
+docs/
+  QUICKSTART.md                      # End-to-end 3-minute installation & first-take walkthrough
+  TUTORIALS.md                       # Multi-clip splitting, RL-LoRA, Script Studio, Word Fine-Tuner
+scripts/
+  generate_changelog.py              # Deterministic CHANGELOG.md builder
+  run_mutation_tests.py              # Ephemeral-sandbox AST mutation test runner
 src/voice_monologue/
-  __init__.py                  # CLI entrypoints (`voice-studio` and `voice-monologue`)
-  audio_utils.py               # WAV/iOS .m4a conversion, NumPy DSP cleanup, cropping, peaks
-  hardware_limits.py           # Dynamic OS, RAM/VRAM, and accelerator capability detection
-  speech_native.py             # Python bridge + smart 8-12s sentence crop selector
-  native/apple_transcribe.swift # Native macOS SpeechAnalyzer / SpeechTranscriber CLI
-  lora.py                      # PyTorch attention LoRA injection, training, and hot-swap
-  engine.py                    # Lazy-loaded F5-TTS wrapper + dynamic safety limits + infilling
-  store.py                     # Local JSON + filesystem store + backups + legacy bootstrap
-  server.py                    # FastAPI REST API + serialized job queue + static SPA serving
+  __init__.py                        # Package version export & CLI entrypoints
+  audio_utils.py                     # Format conversion, NumPy DSP cleanup, cropping, stitching
+  hardware_limits.py                 # Dynamic OS, chip, RAM/VRAM, and safety limit calibration
+  speech_native.py                   # Native SpeechAnalyzer bridge, smart crop & sentence splitter
+  native/apple_transcribe.swift      # macOS SpeechAnalyzer / SpeechTranscriber Swift helper
+  lora.py                            # Hybrid-precision attention LoRA & RL Advantage-Weighted Flow
+  engine.py                          # Lazy F5-TTS lifecycle, duration guardrails, speech infilling
+  store.py                           # Atomic local JSON/WAV store under gitignored studio_data/
+  server.py                          # FastAPI REST API, prioritized JobManager, static SPA host
 frontend/
-  src/                         # React 19 + TypeScript + Vite SPA (Apple HIG, WCAG AA/AAA)
+  src/                               # React 19 + TypeScript + Vite SPA (Apple HIG, WCAG AA/AAA)
 tests/
-  test_studio.py               # Pytest suite covering hardware limits, STT, store, and API
+  test_studio.py                     # Unit, API, RL-LoRA, job queue, and version-sync test suite
 ```

@@ -1,6 +1,6 @@
 [project]
 name = "voice-monologue"
-version = "0.1.0"
+version = "0.3.0"
 description = "Local-first voice cloning library and word-level speech fine-tuning studio powered by F5-TTS"
 authors = [
     { name = "mr8lu", email = "86254153+mr8lu@users.noreply.github.com" }

@@ -45,8 +45,13 @@ export interface SystemLimits {
   recommended_lora_steps: number;
 }
 
+declare global {
+  const __APP_VERSION__: string;
+}
+
 export interface HealthResponse {
   status: string;
+  version?: string;
   engine: EngineStatus;
   speech?: SpeechStatus;
   hardware?: HardwareProfile;

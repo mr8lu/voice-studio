@@ -33,6 +33,12 @@ export function App() {
     const saved = localStorage.getItem("voice-studio-theme");
     return saved === "dark" ? "dark" : "light";
   });
+  const [sysPrefsOpen, setSysPrefsOpen] = useState<boolean>(
+    () => localStorage.getItem("voice-studio-sys-prefs-open") === "true",
+  );
+  const [appVersion, setAppVersion] = useState<string>(
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.3.0",
+  );
   const [activeTab, setActiveTab] = useState<ActiveTab>("library");
 
   const [voices, setVoices] = useState<VoiceProfile[]>([]);
@@ -58,6 +64,10 @@ export function App() {
     localStorage.setItem("voice-studio-theme", theme);
   }, [theme]);
 
+  useEffect(() => {
+    localStorage.setItem("voice-studio-sys-prefs-open", sysPrefsOpen ? "true" : "false");
+  }, [sysPrefsOpen]);
+
   const refreshAll = useCallback(async () => {
     try {
       const [healthRes, voicesRes, takesRes, projectsRes, jobsRes] = await Promise.allSettled([
@@ -72,6 +82,7 @@ export function App() {
       if (healthRes.status === "fulfilled") {
         anySucceeded = true;
         setEngine(healthRes.value.engine);
+        if (healthRes.value.version) setAppVersion(healthRes.value.version.replace(/^v/, ""));
         if (healthRes.value.hardware) setHardware(healthRes.value.hardware);
         if (healthRes.value.limits) setLimits(healthRes.value.limits);
         if (healthRes.value.speech) setSpeechStatus(healthRes.value.speech);
@@ -284,62 +295,123 @@ export function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <div className="engine-card" aria-live="polite">
-            <div className="engine-header">
-              <strong>System</strong>
-              <span
-                className={`status-pill${engine?.busy ? " busy" : engine?.loaded ? " loaded" : ""}`}
-              >
-                <span className="status-dot" aria-hidden="true" />
-                {engine?.busy ? "Active" : engine?.loaded ? "Ready" : "Standby"}
+          <section className="sys-prefs-card" aria-label="System Preferences">
+            <button
+              type="button"
+              className="sys-prefs-toggle"
+              aria-expanded={sysPrefsOpen}
+              aria-controls="system-preferences-panel"
+              onClick={() => setSysPrefsOpen((open) => !open)}
+            >
+              <span className="sys-prefs-title-wrap">
+                <span
+                  className={`sys-prefs-indicator${engine?.busy ? " busy" : engine?.loaded ? " loaded" : ""}`}
+                  title={engine?.busy ? "Engine Active" : engine?.loaded ? "Engine Ready" : "Engine Standby"}
+                  aria-hidden="true"
+                />
+                <span className="sys-prefs-title">System Preferences</span>
               </span>
-            </div>
+              <span className="sys-prefs-right">
+                <span className="sys-prefs-version mono">v{appVersion}</span>
+                <svg
+                  className={`sys-prefs-chevron${sysPrefsOpen ? " open" : ""}`}
+                  width="12"
+                  height="12"
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M3 4.5L6 7.5L9 4.5"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </span>
+            </button>
 
-            <div className="hardware-meta">
-              {hardware ? (
-                <>
-                  <span>
-                    <strong>{hardware.chip}</strong> ·{" "}
-                    <span className="mono">{hardware.memory_gb} GB</span> {hardware.memory_kind}
-                  </span>
-                  <span className="mono">
-                    Safe cap: {limits.max_safe_ref_sec}s ref · {limits.max_safe_edit_sec}s edit
-                  </span>
-                </>
-              ) : (
-                <span className="mono">Safe cap: {limits.max_safe_ref_sec}s ref</span>
-              )}
-              <span>
-                {speechStatus?.available
-                  ? "Apple SpeechAnalyzer ready"
-                  : "Manual transcript mode"}
-              </span>
-              <span style={{ color: "var(--text-muted)" }}>
-                {engine?.loaded
-                  ? `Model on ${engine.device}${engine.active_lora ? " · LoRA" : ""}`
-                  : "0 MB model RAM until needed"}
-              </span>
-            </div>
+            {sysPrefsOpen && (
+              <div id="system-preferences-panel" className="sys-prefs-panel" aria-live="polite">
+                <div className="sys-prefs-group">
+                  <span className="sys-prefs-label">Appearance</span>
+                  <div className="theme-segmented" role="group" aria-label="Appearance">
+                    <button
+                      type="button"
+                      className={theme === "light" ? "active" : ""}
+                      aria-pressed={theme === "light"}
+                      onClick={() => setTheme("light")}
+                    >
+                      Light
+                    </button>
+                    <button
+                      type="button"
+                      className={theme === "dark" ? "active" : ""}
+                      aria-pressed={theme === "dark"}
+                      onClick={() => setTheme("dark")}
+                    >
+                      Dark
+                    </button>
+                  </div>
+                </div>
 
-            {engine?.loaded && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={engine.busy}
-                onClick={() => void handleUnloadEngine()}
-              >
-                Release Memory
-              </button>
+                <div className="sys-prefs-divider" />
+
+                <div className="sys-prefs-group">
+                  <div className="engine-header">
+                    <span className="sys-prefs-label">Verbose</span>
+                    <span
+                      className={`status-pill${engine?.busy ? " busy" : engine?.loaded ? " loaded" : ""}`}
+                    >
+                      <span className="status-dot" aria-hidden="true" />
+                      {engine?.busy ? "Active" : engine?.loaded ? "Ready" : "Standby"}
+                    </span>
+                  </div>
+
+                  <div className="hardware-meta">
+                    {hardware ? (
+                      <>
+                        <span>
+                          <strong>{hardware.chip}</strong> ·{" "}
+                          <span className="mono">{hardware.memory_gb} GB</span> {hardware.memory_kind}
+                        </span>
+                        <span className="mono">
+                          Safe cap: {limits.max_safe_ref_sec}s ref · {limits.max_safe_edit_sec}s edit
+                        </span>
+                      </>
+                    ) : (
+                      <span className="mono">Safe cap: {limits.max_safe_ref_sec}s ref</span>
+                    )}
+                    <span>
+                      {speechStatus?.available
+                        ? "Apple SpeechAnalyzer ready"
+                        : "Manual transcript mode"}
+                    </span>
+                    <span style={{ color: "var(--text-muted)" }}>
+                      {engine?.loaded
+                        ? `Model on ${engine.device}${engine.active_lora ? " · LoRA" : ""}`
+                        : "0 MB model RAM until needed"}
+                    </span>
+                    <span className="mono" style={{ color: "var(--text-muted)" }}>
+                      Release v{appVersion}
+                    </span>
+                  </div>
+
+                  {engine?.loaded && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={engine.busy}
+                      onClick={() => void handleUnloadEngine()}
+                    >
+                      Release Memory
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
-          </div>
-
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-          >
-            {theme === "light" ? "Dark Appearance" : "Light Appearance"}
-          </button>
+          </section>
         </div>
       </aside>
 

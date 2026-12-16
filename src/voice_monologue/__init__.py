@@ -5,21 +5,28 @@ import argparse
 from .engine import (
     DEFAULT_REF_FILE,
     DEFAULT_REF_TEXT,
+    VERSION_FILE,
     EditRegion,
     VoiceEngine,
     VoiceModel,
+    get_version,
 )
 from .server import create_app, run_studio
 from .store import StudioStore
 
+__version__ = get_version()
+
 __all__ = [
     "DEFAULT_REF_FILE",
     "DEFAULT_REF_TEXT",
+    "VERSION_FILE",
     "EditRegion",
     "StudioStore",
     "VoiceEngine",
     "VoiceModel",
+    "__version__",
     "create_app",
+    "get_version",
     "main",
     "studio_main",
 ]
@@ -27,6 +34,7 @@ __all__ = [
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate speech using the cloned F5-TTS voice model.")
+    parser.add_argument("-V", "--version", action="version", version=f"voice-monologue {get_version()}")
     parser.add_argument("text", help="Text to synthesize.")
     parser.add_argument("-o", "--output", default="output.wav", help="Output WAV file path.")
     parser.add_argument("--ref-file", default=str(DEFAULT_REF_FILE), help="Reference voice WAV path.")
@@ -50,6 +58,7 @@ def main() -> None:
 
 def studio_main() -> None:
     parser = argparse.ArgumentParser(description="Launch the local-first Voice Studio web app.")
+    parser.add_argument("-V", "--version", action="version", version=f"voice-studio {get_version()}")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
     parser.add_argument(
