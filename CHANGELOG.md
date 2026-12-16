@@ -24,5 +24,7 @@ Release versions are governed by the root `VERSION` file.
 
 ### Testing & Quality
 
+- *(engine)* Add AST and real F5-TTS E2E guards against torchaudio/torchcodec regressions (`c5c332a`)
+- *(release)* Update CHANGELOG.md for v0.3.1 (`ab4a9a3`)
 - *(release)* Generate CHANGELOG.md for v0.3.1 (`389cc21`)
 - *(release)* Generate CHANGELOG.md for v0.3.0 (`20e6648`)
