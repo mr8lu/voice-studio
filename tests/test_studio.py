@@ -1464,73 +1464,235 @@ def test_lora_safetensors_serialization_and_legacy_pt_fallback(tmp_path: Path) -
         apply_lora_checkpoint(model, corrupt_ckpt)
 
 
-def test_voice_engine_synthesize_uses_soundfile_without_torchcodec(
+def test_static_ast_guard_forbids_torchaudio_io_torchcodec_and_unsafe_f5_wrappers() -> None:
+    """Prevent future regressions where voice_monologue or imported f5_tts helpers call torchaudio.load/save/info."""
+    import ast
+    import inspect
+    import textwrap
+
+    from f5_tts.infer import utils_infer
+
+    from voice_monologue.engine import PROJECT_ROOT
+
+    src_dir = PROJECT_ROOT / "src" / "voice_monologue"
+    py_files = sorted(src_dir.rglob("*.py"))
+    assert py_files, "Expected Python source files in src/voice_monologue"
+
+    forbidden_torchaudio_attrs = {"load", "save", "info", "load_with_torchcodec", "save_with_torchcodec"}
+
+    for py_file in py_files:
+        rel = py_file.relative_to(PROJECT_ROOT)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(rel))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("torchcodec"), (
+                        f"{rel}:{node.lineno} imports torchcodec ({alias.name}), which requires external FFmpeg dylibs"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not mod.startswith("torchcodec"), (
+                    f"{rel}:{node.lineno} imports from torchcodec ({mod}), which requires external FFmpeg dylibs"
+                )
+                imported_names = {alias.name for alias in node.names}
+                assert "infer_process" not in imported_names, (
+                    f"{rel}:{node.lineno} imports infer_process (which calls torchaudio.load -> libtorchcodec); "
+                    "decode via soundfile and call infer_batch_process instead"
+                )
+            elif isinstance(node, ast.Attribute):
+                if isinstance(node.value, ast.Name) and node.value.id == "torchaudio":
+                    assert node.attr not in forbidden_torchaudio_attrs, (
+                        f"{rel}:{node.lineno} accesses torchaudio.{node.attr}, which invokes libtorchcodec in "
+                        "torchaudio >= 2.9; use soundfile (sf.read / sf.write / sf.info) instead"
+                    )
+                if node.attr == "infer_process":
+                    raise AssertionError(
+                        f"{rel}:{node.lineno} references infer_process, which calls torchaudio.load -> libtorchcodec"
+                    )
+                if (
+                    node.attr == "infer"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in {"tts", "_tts"}
+                ):
+                    raise AssertionError(
+                        f"{rel}:{node.lineno} calls {node.value.id}.infer(), which delegates to infer_process / "
+                        "torchaudio.load -> libtorchcodec"
+                    )
+
+    # Audit upstream f5_tts helper functions used by voice_monologue so an f5-tts package upgrade
+    # that introduces torchaudio.load/save/torchcodec inside them is caught immediately in CI.
+    for fn in (
+        utils_infer.chunk_text,
+        utils_infer.infer_batch_process,
+        utils_infer.remove_silence_for_generated_wav,
+    ):
+        fn_src = textwrap.dedent(inspect.getsource(fn))
+        fn_tree = ast.parse(fn_src, filename=fn.__name__)
+        for node in ast.walk(fn_tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "torchaudio":
+                assert node.attr not in forbidden_torchaudio_attrs, (
+                    f"Upstream f5_tts.{fn.__name__} now calls torchaudio.{node.attr}; "
+                    "replace or wrap it with soundfile to avoid libtorchcodec failures"
+                )
+
+
+def test_e2e_real_f5_cfm_dit_pipeline_and_api_without_torchcodec_or_ffmpeg(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Exercise real FastAPI jobs + VoiceEngine + F5-TTS CFM/DiT/MelSpec with torchcodec & FFmpeg blocked."""
+    import sys
     import types
 
     import torch
     import torchaudio
-    from torch import nn
+    from f5_tts.model import CFM, DiT
 
-    from voice_monologue.engine import VoiceEngine
+    # 1. Poison torchaudio I/O entrypoints, block torchcodec imports, and hide Homebrew FFmpeg from PATH
+    def _forbidden_torchcodec(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("Could not load libtorchcodec: forbidden in Voice Studio audio I/O")
 
-    # Simulate broken/absent libtorchcodec so any accidental torchaudio.load() call fails immediately
-    def _boom(*_args: object, **_kwargs: object) -> object:
-        raise RuntimeError("Could not load libtorchcodec")
+    monkeypatch.setattr(torchaudio, "load", _forbidden_torchcodec)
+    monkeypatch.setattr(torchaudio, "save", _forbidden_torchcodec)
+    if hasattr(torchaudio, "info"):
+        monkeypatch.setattr(torchaudio, "info", _forbidden_torchcodec)
+    monkeypatch.setitem(sys.modules, "torchcodec", None)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
 
-    monkeypatch.setattr(torchaudio, "load", _boom)
+    # 2. Construct a real miniature F5-TTS CFM + DiT + MelSpec (24 kHz, 100 mel bins) on CPU
+    vocab_chars = list(" abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,?!'-:")
+    vocab_char_map = {ch: idx for idx, ch in enumerate(vocab_chars)}
+    torch.manual_seed(11)
+    tiny_dit = DiT(
+        dim=32,
+        depth=1,
+        heads=2,
+        dim_head=16,
+        ff_mult=1,
+        mel_dim=100,
+        text_num_embeds=len(vocab_char_map) + 1,
+        conv_layers=0,
+    )
+    tiny_cfm = CFM(
+        transformer=tiny_dit,
+        vocab_char_map=vocab_char_map,
+    ).eval()
 
-    ref_wav = tmp_path / "ref.wav"
-    _write_wav(ref_wav, duration_sec=2.5, sr=24000)
-
-    class _StubModel(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.transformer = nn.Linear(4, 4)
-
-        def sample(
-            self,
-            *,
-            cond: torch.Tensor,
-            text: list[list[str]],
-            duration: int,
-            steps: int,
-            cfg_strength: float,
-            sway_sampling_coef: float,
-        ) -> tuple[torch.Tensor, None]:
-            _ = (cond, text, steps, cfg_strength, sway_sampling_coef)
-            return torch.zeros(1, max(duration, 10), 100, dtype=torch.float32), None
-
-    class _StubVocoder:
+    class _MiniVocos:
         def decode(self, mel: torch.Tensor) -> torch.Tensor:
             frames = int(mel.shape[-1])
-            return torch.full((1, max(256, frames * 256)), 0.05, dtype=torch.float32)
+            samples = max(256, frames * 256)
+            t = torch.linspace(0.0, 1.0, samples, dtype=torch.float32)
+            return (0.15 * torch.sin(2.0 * torch.pi * 220.0 * t)).unsqueeze(0)
 
-    engine = VoiceEngine()
-    engine._tts = types.SimpleNamespace(
-        ema_model=_StubModel(),
-        vocoder=_StubVocoder(),
+    real_engine = VoiceEngine(device="cpu")
+    real_engine._tts = types.SimpleNamespace(
+        ema_model=tiny_cfm,
+        vocoder=_MiniVocos(),
         mel_spec_type="vocos",
         target_sample_rate=24000,
         device=torch.device("cpu"),
         seed=0,
     )
-    engine._loaded_device = "cpu"
+    real_engine._loaded_device = "cpu"
 
-    out_wav = tmp_path / "out.wav"
-    wav, sr, seed_used = engine.synthesize(
-        ref_wav,
-        "Hello from reference audio.",
-        "Synthesizing speech cleanly without libtorchcodec.",
-        seed=123,
-        file_wave=out_wav,
+    # 3. Verify direct VoiceEngine.synthesize on an unnormalized 48 kHz STEREO reference WAV + multi-chunk crossfade
+    stereo_ref = tmp_path / "stereo_48k.wav"
+    t_stereo = np.linspace(0.0, 2.2, int(2.2 * 48000), endpoint=False, dtype=np.float32)
+    stereo_samples = np.column_stack(
+        [0.2 * np.sin(2.0 * np.pi * 220.0 * t_stereo), 0.2 * np.cos(2.0 * np.pi * 330.0 * t_stereo)]
+    )
+    sf.write(str(stereo_ref), stereo_samples, 48000, subtype="PCM_16")
+
+    direct_out = tmp_path / "direct_synth.wav"
+    wav, sr, seed_used = real_engine.synthesize(
+        stereo_ref,
+        "Short reference clip.",
+        "First sentence in batch one. Second sentence triggers multi-chunk crossfading cleanly.",
+        seed=77,
+        nfe_step=2,
+        remove_silence=True,
+        file_wave=direct_out,
     )
     assert sr == 24000
-    assert seed_used == 123
+    assert seed_used == 77
     assert wav.ndim == 1 and len(wav) > 0
-    assert out_wav.is_file()
+    assert direct_out.is_file()
+
+    # 4. Run full FastAPI HTTP workflow wired to the REAL VoiceEngine:
+    #    Upload 44.1 kHz stereo voice -> Train RL-LoRA -> Generate with LoRA -> Word Fine-Tune
+    store = StudioStore(data_dir=tmp_path / "studio_data", bootstrap=False)
+    app = create_app(store=store, engine=real_engine)
+
+    upload_buf = io.BytesIO()
+    t_up = np.linspace(0.0, 2.4, int(2.4 * 44100), endpoint=False, dtype=np.float32)
+    up_stereo = np.column_stack([0.22 * np.sin(2.0 * np.pi * 240.0 * t_up), 0.22 * np.sin(2.0 * np.pi * 240.0 * t_up)])
+    sf.write(upload_buf, up_stereo, 44100, format="WAV", subtype="PCM_16")
+
+    with TestClient(app) as client:
+        create_res = client.post(
+            "/api/voices",
+            data={
+                "name": "No-TorchCodec E2E Voice",
+                "ref_text": "Testing end to end voice profile.",
+                "description": "Regression guard against libtorchcodec",
+                "enhance": "false",
+                "auto_transcribe": "false",
+            },
+            files={"audio": ("stereo_44k.wav", upload_buf.getvalue(), "audio/wav")},
+        )
+        assert create_res.status_code == 201, create_res.text
+        voice_id = create_res.json()["voice"]["id"]
+
+        # Train RL-LoRA adapter through the real background job queue
+        lora_res = client.post(
+            f"/api/voices/{voice_id}/train-lora",
+            json={"rank": 4, "steps": 10, "learning_rate": 1e-4, "use_rl": True, "kl_beta": 0.04},
+        )
+        assert lora_res.status_code == 202, lora_res.text
+        lora_job = _wait_job(client, lora_res.json()["job"]["id"], timeout=15.0)
+        assert lora_job["status"] == "completed", f"RL-LoRA job failed: {lora_job}"
+
+        # Generate speech through POST /api/generate with active LoRA hot-swap & silence trimming
+        gen_res = client.post(
+            "/api/generate",
+            json={
+                "voice_id": voice_id,
+                "text": "Hello from real F5-TTS synthesis without torchcodec.",
+                "nfe_step": 8,
+                "cfg_strength": 2.0,
+                "speed": 1.0,
+                "seed": 99,
+                "remove_silence": True,
+                "use_lora": True,
+                "lora_scale": 1.0,
+            },
+        )
+        assert gen_res.status_code == 202, gen_res.text
+        gen_job = _wait_job(client, gen_res.json()["job"]["id"], timeout=15.0)
+        assert gen_job["status"] == "completed", f"Generate job failed: {gen_job}"
+        take_id = gen_job["result"]["take"]["id"]
+
+        audio_res = client.get(f"/api/takes/{take_id}/audio")
+        assert audio_res.status_code == 200
+        decoded_take, take_sr = sf.read(io.BytesIO(audio_res.content), dtype="float32")
+        assert take_sr == 24000 and len(decoded_take) > 0
+
+        # Run surgical word fine-tuning through POST /api/takes/{take_id}/edit on the generated take
+        ft_res = client.post(
+            f"/api/takes/{take_id}/edit",
+            json={
+                "target_text": "Hello from real F5-TTS synthesis without ffmpeg.",
+                "regions": [{"start_sec": 0.1, "end_sec": 0.35}],
+                "nfe_step": 8,
+                "cfg_strength": 2.0,
+                "seed": 101,
+            },
+        )
+        assert ft_res.status_code == 202, ft_res.text
+        ft_job = _wait_job(client, ft_res.json()["job"]["id"], timeout=15.0)
+        assert ft_job["status"] == "completed", f"Fine-tune job failed: {ft_job}"
+
 
 
 
