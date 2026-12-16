@@ -1464,6 +1464,76 @@ def test_lora_safetensors_serialization_and_legacy_pt_fallback(tmp_path: Path) -
         apply_lora_checkpoint(model, corrupt_ckpt)
 
 
+def test_voice_engine_synthesize_uses_soundfile_without_torchcodec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    import torch
+    import torchaudio
+    from torch import nn
+
+    from voice_monologue.engine import VoiceEngine
+
+    # Simulate broken/absent libtorchcodec so any accidental torchaudio.load() call fails immediately
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("Could not load libtorchcodec")
+
+    monkeypatch.setattr(torchaudio, "load", _boom)
+
+    ref_wav = tmp_path / "ref.wav"
+    _write_wav(ref_wav, duration_sec=2.5, sr=24000)
+
+    class _StubModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer = nn.Linear(4, 4)
+
+        def sample(
+            self,
+            *,
+            cond: torch.Tensor,
+            text: list[list[str]],
+            duration: int,
+            steps: int,
+            cfg_strength: float,
+            sway_sampling_coef: float,
+        ) -> tuple[torch.Tensor, None]:
+            _ = (cond, text, steps, cfg_strength, sway_sampling_coef)
+            return torch.zeros(1, max(duration, 10), 100, dtype=torch.float32), None
+
+    class _StubVocoder:
+        def decode(self, mel: torch.Tensor) -> torch.Tensor:
+            frames = int(mel.shape[-1])
+            return torch.full((1, max(256, frames * 256)), 0.05, dtype=torch.float32)
+
+    engine = VoiceEngine()
+    engine._tts = types.SimpleNamespace(
+        ema_model=_StubModel(),
+        vocoder=_StubVocoder(),
+        mel_spec_type="vocos",
+        target_sample_rate=24000,
+        device=torch.device("cpu"),
+        seed=0,
+    )
+    engine._loaded_device = "cpu"
+
+    out_wav = tmp_path / "out.wav"
+    wav, sr, seed_used = engine.synthesize(
+        ref_wav,
+        "Hello from reference audio.",
+        "Synthesizing speech cleanly without libtorchcodec.",
+        seed=123,
+        file_wave=out_wav,
+    )
+    assert sr == 24000
+    assert seed_used == 123
+    assert wav.ndim == 1 and len(wav) > 0
+    assert out_wav.is_file()
+
+
+
 
 
 

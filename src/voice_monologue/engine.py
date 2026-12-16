@@ -357,9 +357,11 @@ class VoiceEngine:
                 if progress_cb:
                     progress_cb("Synthesizing audio..." + (" (LoRA active)" if lora_path and lora_scale > 0 else ""))
 
+                import torch
                 import tqdm
                 from f5_tts.infer.utils_infer import (
-                    infer_process,
+                    chunk_text,
+                    infer_batch_process,
                     remove_silence_for_generated_wav,
                 )
                 from f5_tts.model.utils import seed_everything
@@ -368,24 +370,39 @@ class VoiceEngine:
                 seed_everything(actual_seed)
                 tts.seed = actual_seed
 
-                wav, sr, _spec = infer_process(
-                    str(ref_path),
-                    format_ref_text(ref_text),
-                    clean_gen,
-                    tts.ema_model,
-                    tts.vocoder,
-                    tts.mel_spec_type,
-                    show_info=lambda _msg: None,
-                    progress=tqdm,
-                    target_rms=target_rms,
-                    cross_fade_duration=cross_fade_duration,
-                    nfe_step=nfe_step,
-                    cfg_strength=cfg_strength,
-                    sway_sampling_coef=sway_sampling_coef,
-                    speed=speed,
-                    fix_duration=fix_duration,
-                    device=tts.device,
+                formatted_ref = format_ref_text(ref_text)
+                audio_np, ref_sr = sf.read(str(ref_path), dtype="float32", always_2d=True)
+                audio_tensor = torch.from_numpy(audio_np.T.copy())
+                ref_duration = max(0.1, audio_tensor.shape[-1] / float(ref_sr))
+                max_chars = max(
+                    1,
+                    int(len(formatted_ref.encode("utf-8")) / ref_duration * max(1.0, 30.0 - ref_duration) * speed),
                 )
+                gen_text_batches = chunk_text(clean_gen, max_chars=max_chars)
+                if not gen_text_batches:
+                    raise ValueError("Generation text produced no synthesizable chunks.")
+
+                wav, sr, _spec = next(
+                    infer_batch_process(
+                        (audio_tensor, int(ref_sr)),
+                        formatted_ref,
+                        gen_text_batches,
+                        tts.ema_model,
+                        tts.vocoder,
+                        mel_spec_type=tts.mel_spec_type,
+                        progress=tqdm,
+                        target_rms=target_rms,
+                        cross_fade_duration=cross_fade_duration,
+                        nfe_step=nfe_step,
+                        cfg_strength=cfg_strength,
+                        sway_sampling_coef=sway_sampling_coef,
+                        speed=speed,
+                        fix_duration=fix_duration,
+                        device=tts.device,
+                    )
+                )
+                if wav is None:
+                    raise RuntimeError("F5-TTS synthesis returned empty audio output.")
 
                 if file_wave is not None:
                     out_path = Path(file_wave)
