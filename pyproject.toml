@@ -1,6 +1,6 @@
 [project]
 name = "voice-monologue"
-version = "0.3.0"
+version = "0.3.1"
 description = "Local-first voice cloning library and word-level speech fine-tuning studio powered by F5-TTS"
 authors = [
     { name = "mr8lu", email = "86254153+mr8lu@users.noreply.github.com" }
@@ -9,10 +9,12 @@ requires-python = ">=3.11"
 dependencies = [
     "f5-tts>=1.2.0",
     "fastapi>=0.168.1",
+    "filelock>=4.3.0",
     "python-multipart>=0.0.34",
+    "safetensors>=0.4.5",
     "soundfile>=0.14.0",
-    "torch<2.9",
-    "torchaudio<2.9",
+    "torch>=2.11.1",
+    "torchaudio>=2.11.1",
     "uvicorn[standard]>=0.58.0",
 ]
 
@@ -29,4 +31,9 @@ dev = [
     "httpx>=0.29.0",
     "pytest>=9.2.0",
     "ruff>=0.17.7",
+]
+
+[tool.uv]
+override-dependencies = [
+    "filelock>=4.3.0",
 ]

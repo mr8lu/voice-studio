@@ -1369,6 +1369,102 @@ def test_mutation_sandbox_excludes_all_personal_audio(tmp_path: Path) -> None:
         mod.assert_no_personal_audio_in_sandbox(sandbox)
 
 
+def test_spa_static_router_blocks_sibling_prefix_path_traversal(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html>Voice Studio SPA</html>", encoding="utf-8")
+    (dist_dir / "favicon.svg").write_text("<svg>icon</svg>", encoding="utf-8")
+
+    # Sibling file and sibling directory sharing the 'dist' string prefix outside dist_dir
+    sibling_file = tmp_path / "dist_secret.txt"
+    sibling_file.write_text("TOP_SECRET_SIBLING_FILE", encoding="utf-8")
+    sibling_dir = tmp_path / "dist_backup"
+    sibling_dir.mkdir()
+    (sibling_dir / "env.txt").write_text("TOP_SECRET_SIBLING_DIR", encoding="utf-8")
+
+    store = StudioStore(data_dir=tmp_path / "studio_data", bootstrap=False)
+    app = create_app(store=store, engine=FakeVoiceEngine(), frontend_dist=dist_dir)
+
+    with TestClient(app) as client:
+        ok_asset = client.get("/favicon.svg")
+        assert ok_asset.status_code == 200
+        assert ok_asset.text == "<svg>icon</svg>"
+
+        spa_route = client.get("/library/voices")
+        assert spa_route.status_code == 200
+        assert spa_route.text == "<html>Voice Studio SPA</html>"
+
+        missing_api = client.get("/api/nonexistent")
+        assert missing_api.status_code == 404
+
+        for attack_path in (
+            "/%2e%2e/dist_secret.txt",
+            "/%2e%2e/dist_backup/env.txt",
+            "/..%2fdist_secret.txt",
+            "/..%2fdist_backup%2fenv.txt",
+        ):
+            res = client.get(attack_path)
+            assert "TOP_SECRET" not in res.text
+            assert res.text == "<html>Voice Studio SPA</html>"
+
+
+def test_lora_safetensors_serialization_and_legacy_pt_fallback(tmp_path: Path) -> None:
+    import torch
+    from torch import nn
+
+    from voice_monologue.lora import extract_lora_state_dict
+
+    class _ToyBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.to_q = nn.Linear(8, 8)
+            self.to_v = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.to_q(x) + self.to_v(x)
+
+    torch.manual_seed(7)
+    x = torch.randn(2, 8)
+    model = _ToyBlock()
+    inject_lora(model, rank=4, alpha=8.0, dropout=0.0)
+    with torch.no_grad():
+        model.to_q.lora_B.fill_(0.5)
+    expected = model(x).detach().clone()
+
+    meta = {"rank": 4, "alpha": 8.0, "target_suffixes": ["to_q", "to_v"], "steps": 5}
+    st_ckpt = tmp_path / "adapter_v2.pt"
+    save_lora_checkpoint(st_ckpt, model, meta)
+
+    # Confirm pickle-free safetensors wire format (does not start with ZIP 'PK' header)
+    assert st_ckpt.read_bytes()[:2] != b"PK"
+
+    # Also verify legacy v1 torch.save checkpoint continues to load cleanly
+    legacy_ckpt = tmp_path / "adapter_legacy_v1.pt"
+    torch.save(
+        {
+            "format": "voice_studio_f5_lora_v1",
+            "meta": meta,
+            "state_dict": extract_lora_state_dict(model),
+        },
+        str(legacy_ckpt),
+    )
+
+    remove_lora(model)
+    apply_lora_checkpoint(model, st_ckpt, scale=1.0)
+    assert torch.allclose(model(x), expected, atol=1e-5)
+
+    remove_lora(model)
+    apply_lora_checkpoint(model, legacy_ckpt, scale=1.0)
+    assert torch.allclose(model(x), expected, atol=1e-5)
+
+    corrupt_ckpt = tmp_path / "corrupt.pt"
+    corrupt_ckpt.write_bytes(b"not-a-valid-safetensors-or-zip")
+    remove_lora(model)
+    with pytest.raises(ValueError, match="Invalid LoRA checkpoint format"):
+        apply_lora_checkpoint(model, corrupt_ckpt)
+
+
+
 
 
 

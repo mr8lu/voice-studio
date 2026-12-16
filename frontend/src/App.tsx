@@ -37,7 +37,7 @@ export function App() {
     () => localStorage.getItem("voice-studio-sys-prefs-open") === "true",
   );
   const [appVersion, setAppVersion] = useState<string>(
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.3.0",
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.3.1",
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>("library");
 

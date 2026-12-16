@@ -31,7 +31,7 @@ def _read_version() -> str:
         val = VERSION_FILE.read_text(encoding="utf-8").strip().removeprefix("v")
         if val:
             return val
-    return "0.3.0"
+    return "0.3.1"
 
 
 def _git_commits() -> list[tuple[str, str, str]]:

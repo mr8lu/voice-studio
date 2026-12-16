@@ -37,7 +37,7 @@ def get_version() -> str:
     try:
         return pkg_version("voice-monologue")
     except PackageNotFoundError:
-        return "0.3.0"
+        return "0.3.1"
 DEFAULT_REF_TEXT = (
     "You notice the quiet details first, before anyone speaks. "
     "Then you see where shortcuts weaken the whole thing, "

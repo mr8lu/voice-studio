@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import random
 import time
@@ -11,6 +12,8 @@ import numpy as np
 import soundfile as sf
 import torch
 import torch.nn.functional as F
+from safetensors import SafetensorError, safe_open
+from safetensors.torch import load_file, save_file
 from torch import nn
 
 from voice_monologue.audio_utils import _resample_linear
@@ -146,13 +149,40 @@ def save_lora_checkpoint(
     """Save compact LoRA adapter weights and metadata to disk; returns file size in KB."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "format": "voice_studio_f5_lora_v1",
-        "meta": meta,
-        "state_dict": extract_lora_state_dict(transformer),
-    }
-    torch.save(payload, str(out))
+    state_dict = extract_lora_state_dict(transformer)
+    save_file(
+        state_dict,
+        str(out),
+        metadata={
+            "format": "voice_studio_f5_lora_v2",
+            "meta_json": json.dumps(meta),
+        },
+    )
     return max(1, round(out.stat().st_size / 1024))
+
+
+def _load_lora_payload(checkpoint_path: Path) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    """Load LoRA metadata and tensors from safetensors (v2) or legacy PyTorch (v1) checkpoints."""
+    with checkpoint_path.open("rb") as fh:
+        magic = fh.read(4)
+
+    if magic[:2] != b"PK":
+        try:
+            with safe_open(str(checkpoint_path), framework="pt", device="cpu") as sf_reader:
+                header_meta = sf_reader.metadata() or {}
+            raw_meta = header_meta.get("meta_json")
+            if not raw_meta:
+                raise ValueError("Invalid LoRA checkpoint format.")
+            parsed_meta = dict(json.loads(raw_meta))
+            tensors = load_file(str(checkpoint_path), device="cpu")
+            return parsed_meta, tensors
+        except (SafetensorError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise ValueError("Invalid LoRA checkpoint format.") from exc
+
+    payload = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict) or "state_dict" not in payload or "meta" not in payload:
+        raise ValueError("Invalid LoRA checkpoint format.")
+    return dict(payload["meta"]), payload["state_dict"]
 
 
 def apply_lora_checkpoint(
@@ -162,12 +192,7 @@ def apply_lora_checkpoint(
     scale: float = 1.0,
 ) -> dict[str, Any]:
     """Load and attach a saved LoRA checkpoint onto transformer at runtime."""
-    payload = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
-    if not isinstance(payload, dict) or "state_dict" not in payload or "meta" not in payload:
-        raise ValueError("Invalid LoRA checkpoint format.")
-
-    meta = dict(payload["meta"])
-    state_dict: dict[str, torch.Tensor] = payload["state_dict"]
+    meta, state_dict = _load_lora_payload(Path(checkpoint_path))
     rank = int(meta.get("rank", 8))
     alpha = float(meta.get("alpha", rank * 2))
     targets = tuple(meta.get("target_suffixes", DEFAULT_LORA_TARGETS))

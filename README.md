@@ -24,7 +24,7 @@ A privacy-first, local neural voice cloning and speech editing studio powered by
 - **Script Studio & Lossless Mastering**:
   - Direct multi-part monologues line-by-line, audition multiple takes per line, and stitch a master 24 kHz WAV with configurable breath pauses.
 - **Apple HIG Minimalistic Interface & Collapsible System Preferences**:
-  - High-contrast **Light** and **Dark** appearances meeting WCAG AA/AAA (Section 508) standards, resilient auto-reconnect on server restarts, live job elapsed timers with cooperative cancellation, and a collapsible **System Preferences** (`Verbose` telemetry + release version `v0.3.0`) sidebar drawer.
+  - High-contrast **Light** and **Dark** appearances meeting WCAG AA/AAA (Section 508) standards, resilient auto-reconnect on server restarts, live job elapsed timers with cooperative cancellation, and a collapsible **System Preferences** (`Verbose` telemetry + release version `v0.3.1`) sidebar drawer.
 - **Zero Voice Leakage by Design**:
   - Personal recordings (`my_voice.wav`, `*.wav`, `*.m4a`), LoRA weights (`*.pt`), and `studio_data/` are gitignored and excluded from all test and mutation sandboxes.
 

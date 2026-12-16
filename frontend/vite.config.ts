@@ -7,8 +7,8 @@ import react from "@vitejs/plugin-react";
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const versionPath = path.resolve(rootDir, "../VERSION");
 const appVersion = fs.existsSync(versionPath)
-  ? fs.readFileSync(versionPath, "utf-8").trim().replace(/^v/, "") || "0.3.0"
-  : "0.3.0";
+  ? fs.readFileSync(versionPath, "utf-8").trim().replace(/^v/, "") || "0.3.1"
+  : "0.3.1";
 
 export default defineConfig({
   plugins: [react()],

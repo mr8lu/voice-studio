@@ -38,8 +38,8 @@ Check these tools before cloning:
 Clone the repository, sync the Python environment, and compile the static UI bundle:
 
 ```bash
-git clone git@github.com:mr8lu/voice-monologue.git
-cd voice-monologue
+git clone git@github.com:mr8lu/voice-studio.git
+cd voice-studio
 
 # 1. Provision .venv and install locked Python dependencies
 uv sync
@@ -88,7 +88,7 @@ Notice that startup completes in under a second. F5-TTS weights stay unloaded (`
 
 ## 5. System Preferences & Memory Control
 
-Click **System Preferences** (`v0.3.0`) at the bottom-left of the sidebar at any time to toggle:
+Click **System Preferences** (`v0.3.1`) at the bottom-left of the sidebar at any time to toggle:
 - **Appearance**: High-contrast **Light** and **Dark** themes (Section 508 / WCAG AA-AAA compliant).
 - **Verbose Telemetry**: Detected chip, unified RAM / VRAM tier, hardware-calibrated reference and edit duration caps, Apple `SpeechAnalyzer` readiness, and a one-click **Release Memory** button to free F5-TTS weights immediately.
 

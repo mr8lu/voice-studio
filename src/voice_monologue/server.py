@@ -1538,10 +1538,11 @@ def create_app(
         def serve_spa(full_path: str) -> FileResponse:
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API endpoint not found.")
-            candidate = (dist_dir / full_path).resolve()
-            if candidate.is_file() and str(candidate).startswith(str(dist_dir.resolve())):
+            dist_root = dist_dir.resolve()
+            candidate = (dist_root / full_path).resolve()
+            if candidate != dist_root and candidate.is_relative_to(dist_root) and candidate.is_file():
                 return FileResponse(candidate)
-            return FileResponse(dist_dir / "index.html")
+            return FileResponse(dist_root / "index.html")
 
     return app
 
