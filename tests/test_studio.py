@@ -14,10 +14,19 @@ from fastapi.testclient import TestClient
 from voice_monologue.audio_utils import (
     compute_waveform_peaks,
     convert_to_wav,
+    enhance_voice_wav,
     inspect_audio,
+    merge_snippets_to_wav,
     stitch_wav_files,
 )
 from voice_monologue.engine import EditRegion, VoiceEngine, validate_edit_regions
+from voice_monologue.lora import (
+    apply_lora_checkpoint,
+    inject_lora,
+    remove_lora,
+    save_lora_checkpoint,
+    set_lora_scale,
+)
 from voice_monologue.server import create_app
 from voice_monologue.store import StudioStore
 
@@ -40,6 +49,8 @@ class FakeVoiceEngine(VoiceEngine):
     def __init__(self) -> None:
         super().__init__(idle_timeout_seconds=300.0)
         self._fake_loaded = False
+        self.last_lora_path: Path | None = None
+        self.last_lora_scale: float = 1.0
 
     def status(self) -> dict[str, Any]:
         return {
@@ -49,11 +60,46 @@ class FakeVoiceEngine(VoiceEngine):
             "device": "cpu-mock",
             "idle_seconds": 0.0 if self._fake_loaded else None,
             "idle_timeout_seconds": self.idle_timeout_seconds,
+            "active_lora": self.last_lora_path.name if self.last_lora_path else None,
         }
 
     def unload(self) -> bool:
         self._fake_loaded = False
         return True
+
+    def train_lora(
+        self,
+        samples: list[tuple[Path, str]],
+        output_path: str | Path,
+        *,
+        rank: int = 8,
+        alpha: float = 16.0,
+        steps: int = 80,
+        learning_rate: float = 1.5e-4,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        self._fake_loaded = True
+        if progress_cb:
+            progress_cb("Training mock LoRA...")
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"MOCK_LORA_WEIGHTS")
+        return {
+            "rank": rank,
+            "alpha": alpha,
+            "steps": steps,
+            "learning_rate": learning_rate,
+            "target_suffixes": ["to_q", "to_k", "to_v", "to_out.0"],
+            "adapter_count": 4,
+            "trainable_params": 1024,
+            "snippet_count": len(samples),
+            "total_audio_sec": 3.0,
+            "final_loss": 0.1234,
+            "best_loss": 0.1111,
+            "elapsed_sec": 0.2,
+            "size_kb": 1.0,
+            "device": "cpu-mock",
+        }
 
     def synthesize(
         self,
@@ -71,9 +117,13 @@ class FakeVoiceEngine(VoiceEngine):
         fix_duration: float | None = None,
         remove_silence: bool = False,
         file_wave: str | Path | None = None,
+        lora_path: str | Path | None = None,
+        lora_scale: float = 1.0,
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[np.ndarray, int, int]:
         self._fake_loaded = True
+        self.last_lora_path = Path(lora_path) if lora_path is not None else None
+        self.last_lora_scale = lora_scale
         if progress_cb:
             progress_cb("Synthesizing (mock)...")
         actual_seed = 42 if seed is None else int(seed)
@@ -97,9 +147,13 @@ class FakeVoiceEngine(VoiceEngine):
         sway_sampling_coef: float = -1.0,
         target_rms: float = 0.1,
         file_wave: str | Path | None = None,
+        lora_path: str | Path | None = None,
+        lora_scale: float = 1.0,
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[np.ndarray, int, int]:
         self._fake_loaded = True
+        self.last_lora_path = Path(lora_path) if lora_path is not None else None
+        self.last_lora_scale = lora_scale
         info = sf.info(str(audio_path))
         validate_edit_regions(edit_regions, info.frames / info.samplerate)
         if progress_cb:
@@ -307,3 +361,235 @@ def test_full_api_voice_library_word_fine_tuning_and_stitch(tmp_path: Path) -> N
         unload_resp = client.post("/api/engine/unload")
         assert unload_resp.status_code == 200
         assert unload_resp.json()["engine"]["loaded"] is False
+
+
+def test_dsp_enhance_crop_and_merge_snippets(tmp_path: Path) -> None:
+    sr = 24000
+    # 0.5s silence + 1.0s tone with low-frequency rumble + 0.5s silence
+    silence = np.zeros(int(0.5 * sr), dtype=np.float32)
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    speech = (0.2 * np.sin(2 * np.pi * 440 * t) + 0.1 * np.sin(2 * np.pi * 30 * t)).astype(np.float32)
+    raw = np.concatenate([silence, speech, silence])
+    src = tmp_path / "noisy.wav"
+    sf.write(str(src), raw, sr, subtype="PCM_16")
+
+    out = tmp_path / "clean.wav"
+    dur, out_sr, ch = enhance_voice_wav(
+        src,
+        out,
+        highpass_hz=80.0,
+        denoise_strength=0.35,
+        trim_silence=True,
+        target_rms=0.09,
+    )
+    assert out_sr == 24000
+    assert ch == 1
+    assert 0.8 <= dur <= 1.35
+
+    cropped = tmp_path / "cropped.wav"
+    crop_dur, _, _ = enhance_voice_wav(src, cropped, start_sec=0.5, end_sec=1.1, trim_silence=False)
+    assert crop_dur == pytest.approx(0.6, abs=0.03)
+
+    s1 = tmp_path / "s1.wav"
+    s2 = tmp_path / "s2.wav"
+    _write_wav(s1, duration_sec=0.8)
+    _write_wav(s2, duration_sec=0.7)
+    merged = tmp_path / "merged.wav"
+    m_dur, m_sr, _ = merge_snippets_to_wav([s1, s2], merged, pause_seconds=0.25)
+    assert m_sr == 24000
+    assert m_dur == pytest.approx(1.75, abs=0.05)
+
+
+def test_lora_inject_save_reload_and_remove(tmp_path: Path) -> None:
+    import torch
+    from torch import nn
+
+    class TinyBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.to_q = nn.Linear(16, 16)
+            self.to_v = nn.Linear(16, 16)
+            self.other = nn.Linear(16, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.other(self.to_q(x) + self.to_v(x))
+
+    torch.manual_seed(0)
+    model = TinyBlock().eval()
+    x = torch.randn(2, 16)
+    base_out = model(x).detach().clone()
+
+    replaced = inject_lora(model, rank=4, alpha=8.0, dropout=0.0)
+    assert set(replaced) == {"to_q", "to_v"}
+    # Zero-init lora_B guarantees identical initial output
+    assert torch.allclose(model(x), base_out, atol=1e-6)
+
+    # Perturb lora_B so adapter produces a measurable delta
+    with torch.no_grad():
+        model.to_q.lora_B.fill_(0.25)
+    adapted_out = model(x).detach().clone()
+    assert not torch.allclose(adapted_out, base_out, atol=1e-4)
+
+    ckpt = tmp_path / "voice_lora.pt"
+    size_kb = save_lora_checkpoint(
+        ckpt,
+        model,
+        {
+            "rank": 4,
+            "alpha": 8.0,
+            "target_suffixes": ["to_q", "to_v"],
+            "steps": 10,
+        },
+    )
+    assert size_kb >= 1
+
+    # Removing LoRA restores exact original nn.Linear modules and output
+    removed_count = remove_lora(model)
+    assert removed_count == 2
+    assert isinstance(model.to_q, nn.Linear)
+    assert torch.allclose(model(x), base_out, atol=1e-6)
+
+    # Reloading checkpoint reproduces adapted output and supports dynamic scale=0
+    apply_lora_checkpoint(model, ckpt, scale=1.0)
+    assert torch.allclose(model(x), adapted_out, atol=1e-5)
+    set_lora_scale(model, 0.0)
+    assert torch.allclose(model(x), base_out, atol=1e-6)
+
+
+def test_ios_m4a_conversion_via_afconvert(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    afconvert = shutil.which("afconvert")
+    if not afconvert:
+        pytest.skip("afconvert not available on this OS")
+
+    src_wav = tmp_path / "memo_src.wav"
+    m4a_file = tmp_path / "New Recording.m4a"
+    _write_wav(src_wav, duration_sec=1.2, sr=48000)
+    proc = subprocess.run(
+        [afconvert, "-f", "m4af", "-d", "aac", str(src_wav), str(m4a_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"Could not encode sample m4a: {proc.stderr}")
+
+    out_wav = tmp_path / "memo_out.wav"
+    dur, sr, ch = convert_to_wav(m4a_file, out_wav, target_sr=24000)
+    assert sr == 24000
+    assert ch == 1
+    assert dur == pytest.approx(1.2, abs=0.12)
+
+
+def test_voice_enhancer_snippets_lora_and_converter_api(tmp_path: Path) -> None:
+    store = StudioStore(data_dir=tmp_path / "studio_data", workspace_root=tmp_path, bootstrap=False)
+    engine = FakeVoiceEngine()
+    app = create_app(store=store, engine=engine)
+
+    with TestClient(app) as client:
+        # Create voice
+        v_resp = client.post(
+            "/api/voices",
+            data={"name": "Daniel", "ref_text": "Initial reference recording."},
+            files={"audio": ("ref.wav", _make_wav_bytes(2.0), "audio/wav")},
+        )
+        assert v_resp.status_code == 201
+        vid = v_resp.json()["voice"]["id"]
+
+        # Enhance + crop voice audio
+        enh_resp = client.post(
+            f"/api/voices/{vid}/enhance-audio",
+            json={
+                "start_sec": 0.2,
+                "end_sec": 1.4,
+                "highpass_hz": 80.0,
+                "denoise_strength": 0.4,
+                "trim_silence": False,
+                "new_ref_text": "Cropped crisp reference.",
+            },
+        )
+        assert enh_resp.status_code == 200
+        enh_voice = enh_resp.json()["voice"]
+        assert enh_voice["enhanced"] is True
+        assert enh_voice["original_audio_filename"] is not None
+        assert enh_voice["duration_sec"] == pytest.approx(1.2, abs=0.05)
+        assert enh_voice["ref_text"] == "Cropped crisp reference."
+        assert client.get(f"/api/voices/{vid}/original-audio").status_code == 200
+
+        # Revert back to original
+        rev_resp = client.post(f"/api/voices/{vid}/revert-audio")
+        assert rev_resp.status_code == 200
+        assert rev_resp.json()["voice"]["enhanced"] is False
+        assert rev_resp.json()["voice"]["duration_sec"] == pytest.approx(2.0, abs=0.05)
+
+        # Add two snippets and merge them into primary
+        s1_resp = client.post(
+            f"/api/voices/{vid}/snippets",
+            data={"label": "Calm", "text": "Look at the room."},
+            files={"audio": ("s1.wav", _make_wav_bytes(1.0), "audio/wav")},
+        )
+        assert s1_resp.status_code == 201
+        s1_id = s1_resp.json()["snippet"]["id"]
+        assert client.get(f"/api/voices/{vid}/snippets/{s1_id}/audio").status_code == 200
+
+        s2_resp = client.post(
+            f"/api/voices/{vid}/snippets",
+            data={"label": "Quiet", "text": "Nobody wants a coat."},
+            files={"audio": ("s2.wav", _make_wav_bytes(1.1), "audio/wav")},
+        )
+        assert s2_resp.status_code == 201
+        s2_id = s2_resp.json()["snippet"]["id"]
+
+        merge_resp = client.post(
+            f"/api/voices/{vid}/merge-snippets",
+            json={"snippet_ids": [s1_id, s2_id], "include_primary": False, "pause_seconds": 0.25},
+        )
+        assert merge_resp.status_code == 200
+        merged_voice = merge_resp.json()["voice"]
+        assert merged_voice["ref_text"] == "Look at the room. Nobody wants a coat."
+        assert merged_voice["duration_sec"] == pytest.approx(2.35, abs=0.08)
+
+        # Train LoRA job
+        train_resp = client.post(
+            f"/api/voices/{vid}/train-lora",
+            json={"rank": 8, "alpha": 16.0, "steps": 40, "include_primary": True},
+        )
+        assert train_resp.status_code == 202
+        train_job = _wait_job(client, train_resp.json()["job"]["id"])
+        assert train_job["status"] == "completed"
+        adapter = train_job["result"]["lora_adapter"]
+        assert adapter["enabled"] is True
+        assert adapter["snippet_count"] == 3
+
+        # Adjust LoRA scale and confirm synthesis receives active LoRA
+        patch_lora = client.patch(f"/api/voices/{vid}/lora", json={"enabled": True, "scale": 0.85})
+        assert patch_lora.status_code == 200
+        assert patch_lora.json()["voice"]["lora_adapter"]["scale"] == 0.85
+
+        gen_resp = client.post("/api/generate", json={"voice_id": vid, "text": "Testing LoRA synthesis."})
+        assert gen_resp.status_code == 202
+        gen_job = _wait_job(client, gen_resp.json()["job"]["id"])
+        assert gen_job["status"] == "completed"
+        assert engine.last_lora_path is not None
+        assert engine.last_lora_scale == pytest.approx(0.85, abs=1e-4)
+
+        # Delete LoRA and snippet
+        assert client.delete(f"/api/voices/{vid}/lora").status_code == 200
+        assert client.delete(f"/api/voices/{vid}/snippets/{s1_id}").status_code == 200
+
+        # Standalone audio converter tool (.m4a/.wav -> 24 kHz WAV)
+        conv_resp = client.post(
+            "/api/tools/convert-audio",
+            files={"audio": ("New Recording 5.wav", _make_wav_bytes(1.3, sr=44100), "audio/wav")},
+        )
+        assert conv_resp.status_code == 201
+        conv = conv_resp.json()["conversion"]
+        assert conv["sample_rate"] == 24000
+        assert conv["download_name"] == "New_Recording_5.wav"
+        assert client.get(f"/api/tools/conversions/{conv['id']}/audio").status_code == 200
+        dl = client.get(f"/api/tools/conversions/{conv['id']}/download")
+        assert dl.status_code == 200
+        assert "attachment" in dl.headers.get("content-disposition", "")
+

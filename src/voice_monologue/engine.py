@@ -96,6 +96,8 @@ class VoiceEngine:
         self._tts: Any = None
         self._loaded_device: str | None = None
         self._last_used_at: float | None = None
+        self._active_lora_path: str | None = None
+        self._active_lora_mtime: float | None = None
         self._busy = False
 
     @property
@@ -118,6 +120,7 @@ class VoiceEngine:
                 "device": self._loaded_device or self.requested_device or "auto",
                 "idle_seconds": idle_sec,
                 "idle_timeout_seconds": self.idle_timeout_seconds,
+                "active_lora": Path(self._active_lora_path).name if self._active_lora_path else None,
             }
 
     def ensure_loaded(self, progress_cb: Callable[[str], None] | None = None) -> Any:
@@ -136,6 +139,41 @@ class VoiceEngine:
             self._last_used_at = time.monotonic()
             return self._tts
 
+    def _sync_lora(
+        self,
+        tts: Any,
+        lora_path: str | Path | None,
+        lora_scale: float = 1.0,
+    ) -> None:
+        """Hot-swap or clear a lightweight LoRA adapter on the loaded DiT transformer."""
+        from .lora import apply_lora_checkpoint, remove_lora, set_lora_scale
+
+        transformer = tts.ema_model.transformer
+        if lora_path is None or lora_scale <= 0.0:
+            if self._active_lora_path is not None:
+                remove_lora(transformer)
+                self._active_lora_path = None
+                self._active_lora_mtime = None
+            return
+
+        resolved = Path(lora_path).resolve()
+        if not resolved.exists():
+            if self._active_lora_path is not None:
+                remove_lora(transformer)
+                self._active_lora_path = None
+                self._active_lora_mtime = None
+            return
+
+        mtime = resolved.stat().st_mtime
+        key = str(resolved)
+        if self._active_lora_path == key and self._active_lora_mtime == mtime:
+            set_lora_scale(transformer, lora_scale)
+            return
+
+        apply_lora_checkpoint(transformer, resolved, scale=lora_scale)
+        self._active_lora_path = key
+        self._active_lora_mtime = mtime
+
     def unload(self) -> bool:
         """Unload model weights and release MPS/CUDA/Python memory."""
         with self._lock:
@@ -146,6 +184,8 @@ class VoiceEngine:
 
             self._tts = None
             self._last_used_at = None
+            self._active_lora_path = None
+            self._active_lora_mtime = None
             gc.collect()
             try:
                 import torch
@@ -168,6 +208,52 @@ class VoiceEngine:
                 return self.unload()
             return False
 
+    def train_lora(
+        self,
+        samples: list[tuple[Path, str]],
+        output_path: str | Path,
+        *,
+        rank: int = 8,
+        alpha: float = 16.0,
+        steps: int = 80,
+        learning_rate: float = 1.5e-4,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Train a compact LoRA adapter for a single voice using its collected reference snippets."""
+        from .lora import remove_lora, train_voice_lora
+
+        with self._lock:
+            self._busy = True
+            try:
+                tts = self.ensure_loaded(progress_cb=progress_cb)
+                if self._active_lora_path is not None:
+                    remove_lora(tts.ema_model.transformer)
+                    self._active_lora_path = None
+                    self._active_lora_mtime = None
+
+                if progress_cb:
+                    progress_cb(f"Training LoRA adapter (rank {rank}, {steps} steps)...")
+
+                def _step_cb(step: int, total: int, loss_val: float) -> None:
+                    if progress_cb:
+                        progress_cb(f"LoRA training step {step}/{total} (loss {loss_val:.4f})...")
+
+                meta = train_voice_lora(
+                    tts.ema_model,
+                    samples,
+                    output_path=output_path,
+                    rank=rank,
+                    alpha=alpha,
+                    steps=steps,
+                    learning_rate=learning_rate,
+                    target_sr=int(tts.target_sample_rate),
+                    progress_cb=_step_cb,
+                )
+                self._last_used_at = time.monotonic()
+                return meta
+            finally:
+                self._busy = False
+
     def synthesize(
         self,
         ref_file: str | Path,
@@ -184,6 +270,8 @@ class VoiceEngine:
         fix_duration: float | None = None,
         remove_silence: bool = False,
         file_wave: str | Path | None = None,
+        lora_path: str | Path | None = None,
+        lora_scale: float = 1.0,
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[np.ndarray, int, int]:
         """Generate speech matching ref_file + ref_text and return (wav, sample_rate, seed_used)."""
@@ -198,8 +286,9 @@ class VoiceEngine:
             self._busy = True
             try:
                 tts = self.ensure_loaded(progress_cb=progress_cb)
+                self._sync_lora(tts, lora_path, lora_scale)
                 if progress_cb:
-                    progress_cb("Synthesizing audio...")
+                    progress_cb("Synthesizing audio..." + (" (LoRA active)" if lora_path and lora_scale > 0 else ""))
 
                 import tqdm
                 from f5_tts.infer.utils_infer import (
@@ -255,6 +344,8 @@ class VoiceEngine:
         sway_sampling_coef: float = -1.0,
         target_rms: float = 0.1,
         file_wave: str | Path | None = None,
+        lora_path: str | Path | None = None,
+        lora_scale: float = 1.0,
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[np.ndarray, int, int]:
         """In-place word/phrase fine-tuning using F5-TTS mel-domain infilling.
@@ -277,6 +368,7 @@ class VoiceEngine:
             self._busy = True
             try:
                 tts = self.ensure_loaded(progress_cb=progress_cb)
+                self._sync_lora(tts, lora_path, lora_scale)
                 if progress_cb:
                     progress_cb("Fine-tuning selected word region(s)...")
 

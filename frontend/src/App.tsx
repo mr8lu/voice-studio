@@ -212,6 +212,12 @@ export function App() {
               {engine?.loaded ? (
                 <>
                   Device: <strong className="mono">{engine.device}</strong>
+                  {engine.active_lora && (
+                    <>
+                      <br />
+                      LoRA: <strong className="mono">active</strong>
+                    </>
+                  )}
                   <br />
                   Auto-unloads after {Math.round(engine.idle_timeout_seconds / 60)}m idle.
                 </>
@@ -256,7 +262,12 @@ export function App() {
           <div className="banner banner-info" role="status" aria-live="polite">
             <div>
               <strong>
-                {activeJobs[0].kind === "word_edit" ? "Word Fine-Tuning" : "Synthesizing Audio"}:
+                {activeJobs[0].kind === "word_edit"
+                  ? "Word Fine-Tuning"
+                  : activeJobs[0].kind === "lora_train"
+                    ? "Training Voice LoRA"
+                    : "Synthesizing Audio"}
+                :
               </strong>{" "}
               {activeJobs[0].message}
               {activeJobs.length > 1 ? ` (+${activeJobs.length - 1} queued)` : ""}
@@ -273,7 +284,10 @@ export function App() {
               <VoiceLibraryView
                 voices={voices}
                 prompts={prompts}
+                activeJobs={activeJobs}
+                isBusy={isBusy}
                 onRefresh={refreshAll}
+                onJobCreated={handleJobCreated}
                 onUseVoiceInQuick={handleUseVoiceInQuick}
                 onError={setErrorMsg}
               />

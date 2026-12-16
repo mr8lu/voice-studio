@@ -43,6 +43,37 @@ class VoiceUpdateRequest(BaseModel):
     is_default: bool | None = None
 
 
+class VoiceEnhanceAudioRequest(BaseModel):
+    start_sec: float | None = Field(default=None, ge=0.0)
+    end_sec: float | None = Field(default=None, gt=0.0)
+    highpass_hz: float = Field(default=80.0, ge=0.0, le=300.0)
+    denoise_strength: float = Field(default=0.35, ge=0.0, le=1.0)
+    trim_silence: bool = True
+    target_rms: float = Field(default=0.09, ge=0.02, le=0.25)
+    from_original: bool = True
+    new_ref_text: str | None = None
+
+
+class MergeSnippetsRequest(BaseModel):
+    snippet_ids: list[str] = Field(min_length=1, max_length=20)
+    include_primary: bool = False
+    pause_seconds: float = Field(default=0.25, ge=0.0, le=2.0)
+
+
+class TrainLoRARequest(BaseModel):
+    rank: int = Field(default=8, ge=2, le=32)
+    alpha: float = Field(default=16.0, ge=1.0, le=64.0)
+    steps: int = Field(default=80, ge=10, le=500)
+    learning_rate: float = Field(default=1.5e-4, ge=1e-6, le=5e-3)
+    include_primary: bool = True
+    snippet_ids: list[str] | None = None
+
+
+class UpdateLoRARequest(BaseModel):
+    enabled: bool | None = None
+    scale: float | None = Field(default=None, ge=0.0, le=1.5)
+
+
 class GenerateRequest(BaseModel):
     voice_id: str
     text: str = Field(min_length=1, max_length=2000)
@@ -344,12 +375,278 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _resolve_active_lora(voice_id: str) -> tuple[Path | None, float]:
+        voice = studio_store.get_voice(voice_id)
+        if not voice:
+            return None, 1.0
+        adapter = voice.get("lora_adapter")
+        if not adapter or not adapter.get("enabled", False):
+            return None, 1.0
+        scale = float(adapter.get("scale", 1.0))
+        if scale <= 0.0:
+            return None, 0.0
+        lora_path = studio_store.get_voice_lora_path(voice_id)
+        return lora_path, scale
+
+    # ---------------------- Audio Converter Tool (.m4a -> .wav) ---------------------- #
+
+    @app.post("/api/tools/convert-audio", status_code=201)
+    async def convert_audio_tool(audio: Annotated[UploadFile, File()]) -> dict[str, Any]:
+        orig_name = audio.filename or "recording.m4a"
+        suffix = Path(orig_name).suffix.lower() or ".m4a"
+        if suffix not in SUPPORTED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{suffix}'. Supported: {', '.join(sorted(SUPPORTED_UPLOAD_EXTENSIONS))}",
+            )
+
+        raw_bytes = await audio.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw_bytes) == 0:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Audio file exceeds the 50 MB limit.")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_in = Path(tmp_dir) / f"convert{suffix}"
+            tmp_in.write_bytes(raw_bytes)
+            try:
+                conversion = studio_store.create_temp_conversion(tmp_in, orig_name)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"conversion": conversion}
+
+    @app.get("/api/tools/conversions/{conv_id}/audio")
+    def stream_converted_audio(conv_id: str) -> FileResponse:
+        try:
+            path, rec = studio_store.get_conversion(conv_id)
+            return FileResponse(path, media_type="audio/wav", filename=rec["download_name"])
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/tools/conversions/{conv_id}/download")
+    def download_converted_audio(conv_id: str) -> FileResponse:
+        try:
+            path, rec = studio_store.get_conversion(conv_id)
+            return FileResponse(
+                path,
+                media_type="audio/wav",
+                filename=rec["download_name"],
+                headers={"Content-Disposition": f'attachment; filename="{rec["download_name"]}"'},
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/voices/{voice_id}/waveform")
     def get_voice_waveform(voice_id: str, bins: int = Query(default=200, ge=32, le=800)) -> dict[str, Any]:
         try:
             path = studio_store.get_voice_audio_path(voice_id)
             return compute_waveform_peaks(path, num_bins=bins)
         except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/voices/{voice_id}/original-audio")
+    def get_voice_original_audio(voice_id: str) -> FileResponse:
+        try:
+            path = studio_store.get_voice_original_audio_path(voice_id)
+            return FileResponse(path, media_type="audio/wav", filename=f"{voice_id}_original.wav")
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/voices/{voice_id}/enhance-audio")
+    def enhance_voice_audio(voice_id: str, payload: VoiceEnhanceAudioRequest) -> dict[str, Any]:
+        try:
+            voice = studio_store.enhance_voice_audio(
+                voice_id,
+                start_sec=payload.start_sec,
+                end_sec=payload.end_sec,
+                highpass_hz=payload.highpass_hz,
+                denoise_strength=payload.denoise_strength,
+                trim_silence=payload.trim_silence,
+                target_rms=payload.target_rms,
+                from_original=payload.from_original,
+                new_ref_text=payload.new_ref_text,
+            )
+            return {"voice": voice}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/voices/{voice_id}/revert-audio")
+    def revert_voice_audio(voice_id: str) -> dict[str, Any]:
+        try:
+            voice = studio_store.revert_voice_audio(voice_id)
+            return {"voice": voice}
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---------------------- Voice Snippets & Merging ---------------------- #
+
+    @app.post("/api/voices/{voice_id}/snippets", status_code=201)
+    async def add_voice_snippet(
+        voice_id: str,
+        text: Annotated[str, Form()],
+        audio: Annotated[UploadFile, File()],
+        label: Annotated[str, Form()] = "",
+    ) -> dict[str, Any]:
+        suffix = Path(audio.filename or "snippet.wav").suffix.lower() or ".wav"
+        if suffix not in SUPPORTED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{suffix}'. Supported: {', '.join(sorted(SUPPORTED_UPLOAD_EXTENSIONS))}",
+            )
+
+        raw_bytes = await audio.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw_bytes) == 0:
+            raise HTTPException(status_code=400, detail="Uploaded snippet audio is empty.")
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Audio file exceeds the 50 MB limit.")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_in = Path(tmp_dir) / f"snippet{suffix}"
+            tmp_in.write_bytes(raw_bytes)
+            try:
+                snippet = studio_store.add_voice_snippet(
+                    voice_id,
+                    source_audio_path=tmp_in,
+                    text=text,
+                    label=label,
+                    source_format=suffix,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"snippet": snippet, "voice": studio_store.get_voice(voice_id)}
+
+    @app.get("/api/voices/{voice_id}/snippets/{snippet_id}/audio")
+    def get_voice_snippet_audio(voice_id: str, snippet_id: str) -> FileResponse:
+        try:
+            path = studio_store.get_voice_snippet_audio_path(voice_id, snippet_id)
+            return FileResponse(path, media_type="audio/wav", filename=f"{snippet_id}.wav")
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/voices/{voice_id}/snippets/{snippet_id}")
+    def delete_voice_snippet(voice_id: str, snippet_id: str) -> dict[str, Any]:
+        try:
+            voice = studio_store.delete_voice_snippet(voice_id, snippet_id)
+            return {"deleted": snippet_id, "voice": voice}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/voices/{voice_id}/merge-snippets")
+    def merge_voice_snippets(voice_id: str, payload: MergeSnippetsRequest) -> dict[str, Any]:
+        try:
+            voice = studio_store.merge_voice_snippets(
+                voice_id,
+                payload.snippet_ids,
+                include_primary=payload.include_primary,
+                pause_seconds=payload.pause_seconds,
+            )
+            return {"voice": voice}
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---------------------- LoRA Voice Fine-Tuning ---------------------- #
+
+    @app.post("/api/voices/{voice_id}/train-lora", status_code=202)
+    def train_voice_lora(voice_id: str, payload: TrainLoRARequest) -> dict[str, Any]:
+        try:
+            voice = studio_store.get_voice(voice_id)
+            if not voice:
+                raise HTTPException(status_code=404, detail=f"Voice not found: {voice_id}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        samples: list[tuple[Path, str]] = []
+        if payload.include_primary:
+            try:
+                samples.append((studio_store.get_voice_audio_path(voice_id), voice["ref_text"]))
+            except FileNotFoundError:
+                pass
+
+        selected_ids = set(payload.snippet_ids) if payload.snippet_ids is not None else None
+        for snip in voice.get("snippets", []):
+            if selected_ids is not None and snip["id"] not in selected_ids:
+                continue
+            try:
+                p = studio_store.get_voice_snippet_audio_path(voice_id, snip["id"])
+                samples.append((p, snip["text"]))
+            except (KeyError, FileNotFoundError):
+                continue
+
+        if not samples:
+            raise HTTPException(
+                status_code=400,
+                detail="At least one audio sample with a transcript is required for LoRA training.",
+            )
+
+        lora_filename, lora_out_path = studio_store.allocate_lora_path(voice_id)
+
+        def _work(progress_cb: Callable[[str], None]) -> dict[str, Any]:
+            meta = voice_engine.train_lora(
+                samples,
+                lora_out_path,
+                rank=payload.rank,
+                alpha=payload.alpha,
+                steps=payload.steps,
+                learning_rate=payload.learning_rate,
+                progress_cb=progress_cb,
+            )
+            meta["filename"] = lora_filename
+            updated_voice = studio_store.set_voice_lora(voice_id, meta)
+            return {"voice": updated_voice, "lora_adapter": updated_voice["lora_adapter"]}
+
+        job = jobs.submit(
+            "lora_train",
+            {
+                "voice_id": voice["id"],
+                "voice_name": voice["name"],
+                "rank": payload.rank,
+                "steps": payload.steps,
+                "snippet_count": len(samples),
+            },
+            _work,
+        )
+        return {"job": job}
+
+    @app.patch("/api/voices/{voice_id}/lora")
+    def update_voice_lora(voice_id: str, payload: UpdateLoRARequest) -> dict[str, Any]:
+        try:
+            voice = studio_store.update_voice_lora(
+                voice_id,
+                enabled=payload.enabled,
+                scale=payload.scale,
+            )
+            return {"voice": voice}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/voices/{voice_id}/lora")
+    def delete_voice_lora(voice_id: str) -> dict[str, Any]:
+        try:
+            voice = studio_store.delete_voice_lora(voice_id)
+            return {"voice": voice}
+        except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -415,6 +712,7 @@ def create_app(
 
         def _work(progress_cb: Callable[[str], None]) -> dict[str, Any]:
             take_id, filename, out_path = studio_store.allocate_take_file()
+            lora_path, lora_scale = _resolve_active_lora(voice["id"])
             _wav, sr, seed_used = voice_engine.synthesize(
                 ref_path,
                 voice["ref_text"],
@@ -424,6 +722,8 @@ def create_app(
                 cfg_strength=payload.cfg_strength,
                 nfe_step=payload.nfe_step,
                 file_wave=out_path,
+                lora_path=lora_path,
+                lora_scale=lora_scale,
                 progress_cb=progress_cb,
             )
             duration, actual_sr, _ch = inspect_audio(out_path)
@@ -497,6 +797,7 @@ def create_app(
 
         def _work(progress_cb: Callable[[str], None]) -> dict[str, Any]:
             new_take_id, filename, out_path = studio_store.allocate_take_file()
+            lora_path, lora_scale = _resolve_active_lora(source_take["voice_id"])
             _wav, sr, seed_used = voice_engine.edit_speech(
                 source_path,
                 payload.target_text,
@@ -505,6 +806,8 @@ def create_app(
                 cfg_strength=payload.cfg_strength,
                 nfe_step=payload.nfe_step,
                 file_wave=out_path,
+                lora_path=lora_path,
+                lora_scale=lora_scale,
                 progress_cb=progress_cb,
             )
             new_duration, actual_sr, _ch = inspect_audio(out_path)

@@ -1,13 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { RecordingPrompt, VoiceProfile, WaveformData } from "../types";
+import type {
+  AudioConversion,
+  RecordingPrompt,
+  StudioJob,
+  VoiceProfile,
+  WaveformData,
+} from "../types";
 import { WavRecorder } from "../wavRecorder";
+import { VoiceEnhancerDrawer } from "./VoiceEnhancerDrawer";
 import { WaveformEditor, formatSec } from "./WaveformEditor";
 
 interface VoiceLibraryViewProps {
   voices: VoiceProfile[];
   prompts: RecordingPrompt[];
+  activeJobs: StudioJob[];
+  isBusy: boolean;
   onRefresh: () => Promise<void>;
+  onJobCreated: (job: StudioJob) => void;
   onUseVoiceInQuick: (voiceId: string) => void;
   onError: (msg: string) => void;
 }
@@ -15,13 +25,25 @@ interface VoiceLibraryViewProps {
 export function VoiceLibraryView({
   voices,
   prompts,
+  activeJobs,
+  isBusy,
   onRefresh,
+  onJobCreated,
   onUseVoiceInQuick,
   onError,
 }: VoiceLibraryViewProps) {
-  const [waveforms, setWaveforms] = useState<Record<string, WaveformData>>({});
+  const [waveforms, setWaveforms] = useState<Record<string, { stamp: string; data: WaveformData }>>({});
   const [showCreator, setShowCreator] = useState(false);
+  const [showConverter, setShowConverter] = useState(false);
   const [inputMode, setInputMode] = useState<"record" | "upload">("record");
+  const [enhancingVoiceId, setEnhancingVoiceId] = useState<string | null>(null);
+
+  // Quick iOS .m4a -> .wav Converter state
+  const [convDragOver, setConvDragOver] = useState(false);
+  const [converting, setConverting] = useState(false);
+  const [conversion, setConversion] = useState<AudioConversion | null>(null);
+  const [convertedSourceFile, setConvertedSourceFile] = useState<File | null>(null);
+  const convInputRef = useRef<HTMLInputElement | null>(null);
 
   // Creator form state
   const [name, setName] = useState("");
@@ -30,7 +52,9 @@ export function VoiceLibraryView({
   const [refText, setRefText] = useState(prompts[0]?.text ?? "");
   const [isDefault, setIsDefault] = useState(false);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadDragOver, setUploadDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Recorder state
   const recorderRef = useRef<WavRecorder | null>(null);
@@ -47,6 +71,11 @@ export function VoiceLibraryView({
   const [editTags, setEditTags] = useState("");
   const [editDescription, setEditDescription] = useState("");
 
+  const enhancingVoice = useMemo(
+    () => voices.find((v) => v.id === enhancingVoiceId) ?? null,
+    [voices, enhancingVoiceId],
+  );
+
   useEffect(() => {
     if (!refText && prompts.length > 0) {
       setRefText(prompts[0].text);
@@ -56,12 +85,13 @@ export function VoiceLibraryView({
   useEffect(() => {
     let active = true;
     voices.forEach((v) => {
-      if (waveforms[v.id]) return;
+      const stamp = `${v.updated_at}:${v.duration_sec}`;
+      if (waveforms[v.id]?.stamp === stamp) return;
       void api
         .voiceWaveform(v.id, 140)
         .then((wf) => {
           if (active) {
-            setWaveforms((prev) => ({ ...prev, [v.id]: wf }));
+            setWaveforms((prev) => ({ ...prev, [v.id]: { stamp, data: wf } }));
           }
         })
         .catch(() => {
@@ -78,6 +108,29 @@ export function VoiceLibraryView({
       if (recordedUrl) URL.revokeObjectURL(recordedUrl);
     };
   }, [recordedUrl]);
+
+  const handleConvertFile = async (file: File) => {
+    setConverting(true);
+    try {
+      const res = await api.convertAudio(file);
+      setConversion(res.conversion);
+      setConvertedSourceFile(file);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to convert audio file to WAV.");
+    } finally {
+      setConverting(false);
+    }
+  };
+
+  const handleUseConversionAsNewVoice = () => {
+    if (!conversion || !convertedSourceFile) return;
+    const stem = conversion.download_name.replace(/\.wav$/i, "").replace(/[_-]+/g, " ");
+    setName(stem || "iOS Voice Memo");
+    setInputMode("upload");
+    setUploadFile(convertedSourceFile);
+    setShowCreator(true);
+    setShowConverter(false);
+  };
 
   const startRecording = async () => {
     try {
@@ -131,7 +184,7 @@ export function VoiceLibraryView({
         : uploadFile;
 
     if (!audioPayload) {
-      onError(inputMode === "record" ? "Record a 6-12 second voice sample first." : "Choose an audio file first.");
+      onError(inputMode === "record" ? "Record a 6-12 second voice sample first." : "Drop or choose an audio file first.");
       return;
     }
 
@@ -203,6 +256,7 @@ export function VoiceLibraryView({
     if (!window.confirm(`Delete voice "${voice.name}" from your local library?`)) return;
     try {
       await api.deleteVoice(voice.id);
+      if (enhancingVoiceId === voice.id) setEnhancingVoiceId(null);
       await onRefresh();
     } catch (err) {
       onError(err instanceof Error ? err.message : "Failed to delete voice.");
@@ -215,14 +269,120 @@ export function VoiceLibraryView({
         <div>
           <h1 className="page-title">Voice Library</h1>
           <p className="page-subtitle">
-            Manage local reference voice clones for F5-TTS. Ideal samples are 6-12 seconds of clean speech paired with an
-            exact transcript. All audio stays strictly local.
+            Manage local reference voice clones for F5-TTS. Click <strong>Enhance</strong> on any voice to crop 6-11s,
+            denoise, bank iOS .m4a snippets, or train a custom LoRA voice adapter.
           </p>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => setShowCreator((s) => !s)}>
-          {showCreator ? "Close Panel" : "+ New Voice Clone"}
-        </button>
+        <div className="row">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setShowConverter((s) => !s)}
+          >
+            {showConverter ? "Close Converter" : "iOS .m4a -> .wav"}
+          </button>
+          <button type="button" className="btn btn-primary" onClick={() => setShowCreator((s) => !s)}>
+            {showCreator ? "Close Panel" : "+ New Voice Clone"}
+          </button>
+        </div>
       </div>
+
+      {showConverter && (
+        <section className="card stack" aria-label="iOS Voice Memo to WAV Converter">
+          <div className="row-between">
+            <div>
+              <h2 style={{ margin: 0, fontSize: "17px" }}>iOS .m4a -&gt; Studio .wav Converter</h2>
+              <p style={{ margin: "4px 0 0", fontSize: "13px", color: "var(--text-secondary)" }}>
+                Drop an iPhone Voice Memo (.m4a, .caf, .aac) or any audio clip to convert locally into 24 kHz 16-bit
+                mono WAV ready for F5-TTS.
+              </p>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={() => setShowConverter(false)}>
+              Hide
+            </button>
+          </div>
+
+          <div
+            className={`dropzone${convDragOver ? " drag-over" : ""}`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setConvDragOver(true);
+            }}
+            onDragLeave={() => setConvDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setConvDragOver(false);
+              const f = e.dataTransfer.files?.[0];
+              if (f) void handleConvertFile(f);
+            }}
+            onClick={() => convInputRef.current?.click()}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                convInputRef.current?.click();
+              }
+            }}
+          >
+            <input
+              ref={convInputRef}
+              type="file"
+              accept=".m4a,.caf,.aac,.wav,.mp3,.flac,.ogg,.aif,.aiff,.webm,audio/*"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleConvertFile(f);
+              }}
+            />
+            <div className="dropzone-title">
+              {converting
+                ? "Converting locally via macOS afconvert..."
+                : "Drag & drop an iPhone Voice Memo (.m4a) here, or click to choose"}
+            </div>
+            <div className="dropzone-hint">
+              Outputs clean 24 kHz 16-bit mono PCM WAV. 100% local - files never leave your Mac.
+            </div>
+          </div>
+
+          {conversion && (
+            <div className="card-subtle stack">
+              <div className="row-between">
+                <div className="row">
+                  <strong style={{ fontSize: "14px" }}>{conversion.download_name}</strong>
+                  <span className="tag tag-success">24.0 kHz Mono WAV</span>
+                  <span className="mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                    {formatSec(conversion.duration_sec)} · {Math.round(conversion.size_bytes / 1024)} KB
+                  </span>
+                </div>
+                <div className="row">
+                  <a
+                    className="btn btn-sm btn-primary"
+                    href={api.convertedDownloadUrl(conversion.id)}
+                    download={conversion.download_name}
+                  >
+                    Download .wav
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-accent-soft"
+                    onClick={handleUseConversionAsNewVoice}
+                  >
+                    Use as New Voice Clone
+                  </button>
+                </div>
+              </div>
+
+              <WaveformEditor
+                audioUrl={api.convertedAudioUrl(conversion.id)}
+                peaks={conversion.waveform.peaks}
+                durationSec={conversion.duration_sec}
+                height={58}
+              />
+            </div>
+          )}
+        </section>
+      )}
 
       {showCreator && (
         <form className="card stack" onSubmit={(e) => void handleCreateVoice(e)}>
@@ -245,7 +405,7 @@ export function VoiceLibraryView({
                 className={inputMode === "upload" ? "active" : ""}
                 onClick={() => setInputMode("upload")}
               >
-                Upload Audio File
+                Upload / Drop .m4a
               </button>
             </div>
           </div>
@@ -337,14 +497,60 @@ export function VoiceLibraryView({
             </div>
           ) : (
             <div className="field">
-              <label htmlFor="voice-file">Audio File (WAV, M4A, MP3, FLAC, OGG, AIFF - normalized to 24kHz mono WAV)</label>
-              <input
-                id="voice-file"
-                type="file"
-                className="input"
-                accept=".wav,.mp3,.m4a,.flac,.ogg,.aif,.aiff,.webm,audio/*"
-                onChange={(e) => setUploadFile(e.target.files?.[0] ?? null)}
-              />
+              <label htmlFor="voice-file">
+                Audio File (Drag &amp; drop iOS .m4a, .caf, .aac, .wav, .mp3, .flac - auto-normalized to 24 kHz WAV)
+              </label>
+              <div
+                className={`dropzone${uploadDragOver ? " drag-over" : ""}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setUploadDragOver(true);
+                }}
+                onDragLeave={() => setUploadDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setUploadDragOver(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) {
+                    setUploadFile(f);
+                    if (!name.trim()) {
+                      setName(f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "));
+                    }
+                  }
+                }}
+                onClick={() => uploadInputRef.current?.click()}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    uploadInputRef.current?.click();
+                  }
+                }}
+              >
+                <input
+                  id="voice-file"
+                  ref={uploadInputRef}
+                  type="file"
+                  accept=".m4a,.caf,.aac,.wav,.mp3,.flac,.ogg,.aif,.aiff,.webm,audio/*"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    setUploadFile(f);
+                    if (f && !name.trim()) {
+                      setName(f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "));
+                    }
+                  }}
+                />
+                <div className="dropzone-title">
+                  {uploadFile
+                    ? `Selected: ${uploadFile.name}`
+                    : "Drop an iOS Voice Memo (.m4a) or audio file here, or click to browse"}
+                </div>
+                <div className="dropzone-hint">
+                  Automatically converts to 24 kHz 16-bit mono WAV on import
+                </div>
+              </div>
             </div>
           )}
 
@@ -383,7 +589,7 @@ export function VoiceLibraryView({
 
       <div className="grid-2">
         {voices.map((voice) => {
-          const wf = waveforms[voice.id];
+          const wf = waveforms[voice.id]?.data;
           const isEditing = editingVoiceId === voice.id;
           return (
             <article key={voice.id} className="card stack">
@@ -391,9 +597,18 @@ export function VoiceLibraryView({
                 <div className="row">
                   <h2 style={{ margin: 0, fontSize: "17px" }}>{voice.name}</h2>
                   {voice.is_default && <span className="tag tag-primary">Default</span>}
+                  {voice.enhanced && <span className="tag tag-success">Cleaned</span>}
+                  {voice.lora_adapter && (
+                    <span className={`tag ${voice.lora_adapter.enabled ? "tag-primary" : "tag-warning"}`}>
+                      {voice.lora_adapter.enabled
+                        ? `LoRA ${voice.lora_adapter.scale.toFixed(2)}x`
+                        : "LoRA Off"}
+                    </span>
+                  )}
                 </div>
                 <span className="mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                   {formatSec(voice.duration_sec)} · {(voice.sample_rate / 1000).toFixed(1)} kHz
+                  {voice.snippets.length > 0 ? ` · +${voice.snippets.length} clip${voice.snippets.length === 1 ? "" : "s"}` : ""}
                 </span>
               </div>
 
@@ -414,7 +629,7 @@ export function VoiceLibraryView({
               )}
 
               <WaveformEditor
-                audioUrl={api.voiceAudioUrl(voice.id)}
+                audioUrl={api.voiceAudioUrl(voice.id, voice.updated_at)}
                 peaks={wf?.peaks ?? []}
                 durationSec={voice.duration_sec}
                 height={62}
@@ -484,6 +699,13 @@ export function VoiceLibraryView({
                 <div className="row">
                   <button
                     type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => setEnhancingVoiceId(voice.id)}
+                  >
+                    Enhance
+                  </button>
+                  <button
+                    type="button"
                     className="btn btn-sm btn-accent-soft"
                     onClick={() => onUseVoiceInQuick(voice.id)}
                   >
@@ -515,6 +737,19 @@ export function VoiceLibraryView({
           );
         })}
       </div>
+
+      {enhancingVoice && (
+        <VoiceEnhancerDrawer
+          voice={enhancingVoice}
+          prompts={prompts}
+          activeJobs={activeJobs}
+          isBusy={isBusy}
+          onClose={() => setEnhancingVoiceId(null)}
+          onRefresh={onRefresh}
+          onJobCreated={onJobCreated}
+          onError={onError}
+        />
+      )}
     </div>
   );
 }

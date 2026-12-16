@@ -1,4 +1,5 @@
 import type {
+  AudioConversion,
   AudioTake,
   EditRegion,
   EngineStatus,
@@ -8,6 +9,7 @@ import type {
   ScriptProject,
   StudioJob,
   VoiceProfile,
+  VoiceSnippet,
   WaveformData,
 } from "./types";
 
@@ -53,9 +55,104 @@ export const api = {
     request<{ deleted: string }>(`/api/voices/${encodeURIComponent(voiceId)}`, {
       method: "DELETE",
     }),
-  voiceAudioUrl: (voiceId: string) => `/api/voices/${encodeURIComponent(voiceId)}/audio`,
+  voiceAudioUrl: (voiceId: string, cacheBust?: string) =>
+    `/api/voices/${encodeURIComponent(voiceId)}/audio${cacheBust ? `?v=${encodeURIComponent(cacheBust)}` : ""}`,
+  voiceOriginalAudioUrl: (voiceId: string, cacheBust?: string) =>
+    `/api/voices/${encodeURIComponent(voiceId)}/original-audio${cacheBust ? `?v=${encodeURIComponent(cacheBust)}` : ""}`,
   voiceWaveform: (voiceId: string, bins = 180) =>
     request<WaveformData>(`/api/voices/${encodeURIComponent(voiceId)}/waveform?bins=${bins}`),
+
+  enhanceVoiceAudio: (
+    voiceId: string,
+    payload: {
+      start_sec?: number | null;
+      end_sec?: number | null;
+      highpass_hz?: number;
+      denoise_strength?: number;
+      trim_silence?: boolean;
+      target_rms?: number;
+      from_original?: boolean;
+      new_ref_text?: string | null;
+    },
+  ) =>
+    request<{ voice: VoiceProfile }>(`/api/voices/${encodeURIComponent(voiceId)}/enhance-audio`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  revertVoiceAudio: (voiceId: string) =>
+    request<{ voice: VoiceProfile }>(`/api/voices/${encodeURIComponent(voiceId)}/revert-audio`, {
+      method: "POST",
+    }),
+
+  addVoiceSnippet: (voiceId: string, formData: FormData) =>
+    request<{ snippet: VoiceSnippet; voice: VoiceProfile }>(
+      `/api/voices/${encodeURIComponent(voiceId)}/snippets`,
+      { method: "POST", body: formData },
+    ),
+  voiceSnippetAudioUrl: (voiceId: string, snippetId: string) =>
+    `/api/voices/${encodeURIComponent(voiceId)}/snippets/${encodeURIComponent(snippetId)}/audio`,
+  deleteVoiceSnippet: (voiceId: string, snippetId: string) =>
+    request<{ deleted: string; voice: VoiceProfile }>(
+      `/api/voices/${encodeURIComponent(voiceId)}/snippets/${encodeURIComponent(snippetId)}`,
+      { method: "DELETE" },
+    ),
+  mergeVoiceSnippets: (
+    voiceId: string,
+    payload: {
+      snippet_ids: string[];
+      include_primary?: boolean;
+      pause_seconds?: number;
+    },
+  ) =>
+    request<{ voice: VoiceProfile }>(`/api/voices/${encodeURIComponent(voiceId)}/merge-snippets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  trainVoiceLora: (
+    voiceId: string,
+    payload: {
+      rank?: number;
+      alpha?: number;
+      steps?: number;
+      learning_rate?: number;
+      include_primary?: boolean;
+      snippet_ids?: string[] | null;
+    },
+  ) =>
+    request<{ job: StudioJob }>(`/api/voices/${encodeURIComponent(voiceId)}/train-lora`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  updateVoiceLora: (
+    voiceId: string,
+    payload: { enabled?: boolean; scale?: number },
+  ) =>
+    request<{ voice: VoiceProfile }>(`/api/voices/${encodeURIComponent(voiceId)}/lora`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  deleteVoiceLora: (voiceId: string) =>
+    request<{ voice: VoiceProfile }>(`/api/voices/${encodeURIComponent(voiceId)}/lora`, {
+      method: "DELETE",
+    }),
+
+  convertAudio: (file: File) => {
+    const form = new FormData();
+    form.append("audio", file);
+    return request<{ conversion: AudioConversion }>("/api/tools/convert-audio", {
+      method: "POST",
+      body: form,
+    });
+  },
+  convertedAudioUrl: (convId: string) =>
+    `/api/tools/conversions/${encodeURIComponent(convId)}/audio`,
+  convertedDownloadUrl: (convId: string) =>
+    `/api/tools/conversions/${encodeURIComponent(convId)}/download`,
 
   listTakes: (params?: { voice_id?: string; project_id?: string }) => {
     const qs = new URLSearchParams();

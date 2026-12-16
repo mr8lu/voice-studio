@@ -10,7 +10,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .audio_utils import convert_to_wav, inspect_audio
+from .audio_utils import (
+    compute_waveform_peaks,
+    convert_to_wav,
+    enhance_voice_wav,
+    inspect_audio,
+    merge_snippets_to_wav,
+)
 from .engine import DEFAULT_REF_FILE, DEFAULT_REF_TEXT, PROJECT_ROOT
 
 DEFAULT_MONOLOGUE_CHUNKS = [
@@ -87,6 +93,9 @@ class StudioStore:
         self.workspace_root = Path(workspace_root) if workspace_root is not None else PROJECT_ROOT
         self.data_dir = Path(data_dir) if data_dir is not None else (self.workspace_root / "studio_data")
         self.voices_dir = self.data_dir / "voices"
+        self.snippets_dir = self.data_dir / "snippets"
+        self.lora_dir = self.data_dir / "lora"
+        self.conversions_dir = self.data_dir / "conversions"
         self.takes_dir = self.data_dir / "takes"
         self.exports_dir = self.data_dir / "exports"
         self.db_path = self.data_dir / "library.json"
@@ -94,13 +103,25 @@ class StudioStore:
         self._lock = threading.RLock()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.voices_dir.mkdir(parents=True, exist_ok=True)
+        self.snippets_dir.mkdir(parents=True, exist_ok=True)
+        self.lora_dir.mkdir(parents=True, exist_ok=True)
+        self.conversions_dir.mkdir(parents=True, exist_ok=True)
         self.takes_dir.mkdir(parents=True, exist_ok=True)
         self.exports_dir.mkdir(parents=True, exist_ok=True)
+        self._conversions_index: dict[str, dict[str, Any]] = {}
 
         if not self.db_path.exists():
             self._write_state({"voices": [], "takes": [], "projects": []})
             if bootstrap:
                 self._bootstrap_existing_workspace()
+
+    @staticmethod
+    def _normalize_voice(voice: dict[str, Any]) -> dict[str, Any]:
+        voice.setdefault("enhanced", False)
+        voice.setdefault("original_audio_filename", None)
+        voice.setdefault("snippets", [])
+        voice.setdefault("lora_adapter", None)
+        return voice
 
     def _read_state(self) -> dict[str, Any]:
         with self._lock:
@@ -109,6 +130,8 @@ class StudioStore:
             data.setdefault("voices", [])
             data.setdefault("takes", [])
             data.setdefault("projects", [])
+            for voice in data["voices"]:
+                self._normalize_voice(voice)
             return data
 
     def _write_state(self, state: dict[str, Any]) -> None:
@@ -234,19 +257,21 @@ class StudioStore:
                 for existing in state["voices"]:
                     existing["is_default"] = False
 
-            record = {
-                "id": voice_id,
-                "name": clean_name,
-                "description": description.strip(),
-                "tags": clean_tags,
-                "ref_text": clean_text,
-                "audio_filename": audio_filename,
-                "duration_sec": duration,
-                "sample_rate": sr,
-                "is_default": make_default,
-                "created_at": now,
-                "updated_at": now,
-            }
+            record = self._normalize_voice(
+                {
+                    "id": voice_id,
+                    "name": clean_name,
+                    "description": description.strip(),
+                    "tags": clean_tags,
+                    "ref_text": clean_text,
+                    "audio_filename": audio_filename,
+                    "duration_sec": duration,
+                    "sample_rate": sr,
+                    "is_default": make_default,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
             state["voices"].append(record)
             self._write_state(state)
             return record
@@ -290,6 +315,361 @@ class StudioStore:
             self._write_state(state)
             return target
 
+    def _ensure_original_backup_locked(self, voice: dict[str, Any]) -> Path:
+        """Create a permanent copy of the voice's original audio before first edit/enhance."""
+        if voice.get("original_audio_filename"):
+            orig_path = self._safe_resolve(self.voices_dir, voice["original_audio_filename"])
+            if orig_path.exists():
+                return orig_path
+        orig_name = f"{voice['id']}_orig.wav"
+        orig_path = self._safe_resolve(self.voices_dir, orig_name)
+        cur_path = self._safe_resolve(self.voices_dir, voice["audio_filename"])
+        shutil.copy2(cur_path, orig_path)
+        voice["original_audio_filename"] = orig_name
+        return orig_path
+
+    def get_voice_original_audio_path(self, voice_id: str) -> Path:
+        voice = self.get_voice(voice_id)
+        if not voice:
+            raise KeyError(f"Voice not found: {voice_id}")
+        orig_name = voice.get("original_audio_filename")
+        if not orig_name:
+            raise FileNotFoundError(f"No original audio backup for voice {voice_id}")
+        path = self._safe_resolve(self.voices_dir, orig_name)
+        if not path.exists():
+            raise FileNotFoundError(f"Original audio backup missing for voice {voice_id}")
+        return path
+
+    def enhance_voice_audio(
+        self,
+        voice_id: str,
+        *,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        highpass_hz: float = 80.0,
+        denoise_strength: float = 0.35,
+        trim_silence: bool = True,
+        target_rms: float = 0.09,
+        from_original: bool = True,
+        new_ref_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Crop and/or DSP-enhance a voice's reference audio while preserving the original backup."""
+        _validate_id(voice_id)
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                raise KeyError(f"Voice not found: {voice_id}")
+
+            orig_path = self._ensure_original_backup_locked(target)
+            cur_path = self._safe_resolve(self.voices_dir, target["audio_filename"])
+            src_path = orig_path if (from_original and orig_path.exists()) else cur_path
+            tmp_out = self._safe_resolve(self.voices_dir, f"{voice_id}_enh_tmp.wav")
+
+            try:
+                duration, sr, _ch = enhance_voice_wav(
+                    src_path,
+                    tmp_out,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    highpass_hz=highpass_hz,
+                    denoise_strength=denoise_strength,
+                    trim_silence=trim_silence,
+                    target_rms=target_rms,
+                )
+                os.replace(tmp_out, cur_path)
+            finally:
+                if tmp_out.exists():
+                    tmp_out.unlink(missing_ok=True)
+
+            target["duration_sec"] = duration
+            target["sample_rate"] = sr
+            target["enhanced"] = True
+            if new_ref_text is not None and new_ref_text.strip():
+                target["ref_text"] = new_ref_text.strip()
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return target
+
+    def revert_voice_audio(self, voice_id: str) -> dict[str, Any]:
+        """Restore the original un-enhanced audio backup for a voice."""
+        _validate_id(voice_id)
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                raise KeyError(f"Voice not found: {voice_id}")
+            orig_name = target.get("original_audio_filename")
+            if not orig_name:
+                raise ValueError("No original recording backup exists for this voice.")
+            orig_path = self._safe_resolve(self.voices_dir, orig_name)
+            if not orig_path.exists():
+                raise FileNotFoundError("Original audio backup file is missing.")
+
+            cur_path = self._safe_resolve(self.voices_dir, target["audio_filename"])
+            shutil.copy2(orig_path, cur_path)
+            duration, sr, _ch = inspect_audio(cur_path)
+            target["duration_sec"] = duration
+            target["sample_rate"] = sr
+            target["enhanced"] = False
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return target
+
+    # ---------------------- Voice Snippets ---------------------- #
+
+    def add_voice_snippet(
+        self,
+        voice_id: str,
+        *,
+        source_audio_path: str | Path,
+        text: str,
+        label: str = "",
+        source_format: str = ".wav",
+    ) -> dict[str, Any]:
+        """Add a short training/style snippet (auto-converting .m4a/.caf/etc. to 24 kHz WAV) to a voice."""
+        _validate_id(voice_id)
+        clean_text = text.strip()
+        if not clean_text:
+            raise ValueError("Snippet transcript cannot be empty.")
+
+        snippet_id = _new_id("snip")
+        filename = f"{voice_id}_{snippet_id}.wav"
+        dst_path = self._safe_resolve(self.snippets_dir, filename)
+        duration, sr, _ch = convert_to_wav(source_audio_path, dst_path, target_sr=24000)
+
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                dst_path.unlink(missing_ok=True)
+                raise KeyError(f"Voice not found: {voice_id}")
+
+            snippet = {
+                "id": snippet_id,
+                "label": label.strip() or f"Snippet #{len(target['snippets']) + 1}",
+                "text": clean_text,
+                "audio_filename": filename,
+                "duration_sec": duration,
+                "sample_rate": sr,
+                "source_format": source_format.lower(),
+                "created_at": _utc_now(),
+            }
+            target["snippets"].append(snippet)
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return snippet
+
+    def get_voice_snippet_audio_path(self, voice_id: str, snippet_id: str) -> Path:
+        _validate_id(voice_id)
+        _validate_id(snippet_id)
+        voice = self.get_voice(voice_id)
+        if not voice:
+            raise KeyError(f"Voice not found: {voice_id}")
+        snippet = next((s for s in voice.get("snippets", []) if s["id"] == snippet_id), None)
+        if not snippet:
+            raise KeyError(f"Snippet not found: {snippet_id}")
+        path = self._safe_resolve(self.snippets_dir, snippet["audio_filename"])
+        if not path.exists():
+            raise FileNotFoundError(f"Snippet audio missing: {snippet_id}")
+        return path
+
+    def delete_voice_snippet(self, voice_id: str, snippet_id: str) -> dict[str, Any]:
+        _validate_id(voice_id)
+        _validate_id(snippet_id)
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                raise KeyError(f"Voice not found: {voice_id}")
+            snippet = next((s for s in target.get("snippets", []) if s["id"] == snippet_id), None)
+            if snippet is None:
+                raise KeyError(f"Snippet not found: {snippet_id}")
+
+            path = self._safe_resolve(self.snippets_dir, snippet["audio_filename"])
+            path.unlink(missing_ok=True)
+            target["snippets"] = [s for s in target["snippets"] if s["id"] != snippet_id]
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return target
+
+    def merge_voice_snippets(
+        self,
+        voice_id: str,
+        snippet_ids: list[str],
+        *,
+        include_primary: bool = False,
+        pause_seconds: float = 0.25,
+    ) -> dict[str, Any]:
+        """Merge selected short snippets into the voice's primary reference clip + combined transcript."""
+        _validate_id(voice_id)
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                raise KeyError(f"Voice not found: {voice_id}")
+
+            orig_path = self._ensure_original_backup_locked(target)
+            cur_path = self._safe_resolve(self.voices_dir, target["audio_filename"])
+
+            paths: list[Path] = []
+            texts: list[str] = []
+            if include_primary:
+                paths.append(orig_path if orig_path.exists() else cur_path)
+                texts.append(target["ref_text"].strip())
+
+            snip_map = {s["id"]: s for s in target.get("snippets", [])}
+            for sid in snippet_ids:
+                _validate_id(sid)
+                snip = snip_map.get(sid)
+                if snip is None:
+                    raise KeyError(f"Snippet not found: {sid}")
+                p = self._safe_resolve(self.snippets_dir, snip["audio_filename"])
+                if not p.exists():
+                    raise FileNotFoundError(f"Snippet audio missing: {sid}")
+                paths.append(p)
+                texts.append(snip["text"].strip())
+
+            if not paths:
+                raise ValueError("Select at least one snippet to merge into the reference clip.")
+
+            tmp_out = self._safe_resolve(self.voices_dir, f"{voice_id}_merge_tmp.wav")
+            try:
+                duration, sr, _ch = merge_snippets_to_wav(paths, tmp_out, pause_seconds=pause_seconds)
+                os.replace(tmp_out, cur_path)
+            finally:
+                if tmp_out.exists():
+                    tmp_out.unlink(missing_ok=True)
+
+            target["duration_sec"] = duration
+            target["sample_rate"] = sr
+            target["ref_text"] = " ".join(t for t in texts if t)
+            target["enhanced"] = True
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return target
+
+    # ---------------------- LoRA Adapters ---------------------- #
+
+    def allocate_lora_path(self, voice_id: str) -> tuple[str, Path]:
+        _validate_id(voice_id)
+        filename = f"{voice_id}_lora.pt"
+        return filename, self._safe_resolve(self.lora_dir, filename)
+
+    def get_voice_lora_path(self, voice_id: str) -> Path | None:
+        voice = self.get_voice(voice_id)
+        if not voice:
+            return None
+        adapter = voice.get("lora_adapter")
+        if not adapter or not adapter.get("filename"):
+            return None
+        path = self._safe_resolve(self.lora_dir, adapter["filename"])
+        return path if path.exists() else None
+
+    def set_voice_lora(self, voice_id: str, adapter_meta: dict[str, Any]) -> dict[str, Any]:
+        _validate_id(voice_id)
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                raise KeyError(f"Voice not found: {voice_id}")
+
+            prev = target.get("lora_adapter") or {}
+            target["lora_adapter"] = {
+                **adapter_meta,
+                "enabled": True,
+                "scale": float(prev.get("scale", 1.0)),
+                "trained_at": _utc_now(),
+            }
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return target
+
+    def update_voice_lora(
+        self,
+        voice_id: str,
+        *,
+        enabled: bool | None = None,
+        scale: float | None = None,
+    ) -> dict[str, Any]:
+        _validate_id(voice_id)
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                raise KeyError(f"Voice not found: {voice_id}")
+            if not target.get("lora_adapter"):
+                raise ValueError("This voice does not have a trained LoRA adapter yet.")
+            if enabled is not None:
+                target["lora_adapter"]["enabled"] = bool(enabled)
+            if scale is not None:
+                target["lora_adapter"]["scale"] = round(float(max(0.0, min(scale, 1.5))), 2)
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return target
+
+    def delete_voice_lora(self, voice_id: str) -> dict[str, Any]:
+        _validate_id(voice_id)
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                raise KeyError(f"Voice not found: {voice_id}")
+            adapter = target.get("lora_adapter")
+            if adapter and adapter.get("filename"):
+                path = self._safe_resolve(self.lora_dir, adapter["filename"])
+                path.unlink(missing_ok=True)
+            target["lora_adapter"] = None
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return target
+
+    # ---------------------- Standalone Audio Converter (.m4a -> .wav) ---------------------- #
+
+    def create_temp_conversion(self, source_path: str | Path, original_name: str) -> dict[str, Any]:
+        """Convert an uploaded file (e.g. iOS Voice Memo .m4a) into a clean downloadable 24 kHz WAV."""
+        conv_id = _new_id("conv")
+        filename = f"{conv_id}.wav"
+        dst_path = self._safe_resolve(self.conversions_dir, filename)
+        duration, sr, _ch = convert_to_wav(source_path, dst_path, target_sr=24000)
+        waveform = compute_waveform_peaks(dst_path, num_bins=180)
+
+        stem = Path(original_name or "recording").stem
+        safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", stem).strip("_") or "converted"
+        download_name = f"{safe_stem}.wav"
+
+        record = {
+            "id": conv_id,
+            "original_name": original_name,
+            "download_name": download_name,
+            "filename": filename,
+            "duration_sec": duration,
+            "sample_rate": sr,
+            "size_bytes": dst_path.stat().st_size,
+            "waveform": waveform,
+            "created_at": _utc_now(),
+        }
+        with self._lock:
+            self._conversions_index[conv_id] = record
+            # Prune oldest temp conversions if more than 25 accumulate
+            if len(self._conversions_index) > 25:
+                oldest_id = next(iter(self._conversions_index))
+                old_rec = self._conversions_index.pop(oldest_id)
+                old_path = self._safe_resolve(self.conversions_dir, old_rec["filename"])
+                old_path.unlink(missing_ok=True)
+        return record
+
+    def get_conversion(self, conv_id: str) -> tuple[Path, dict[str, Any]]:
+        _validate_id(conv_id)
+        with self._lock:
+            rec = self._conversions_index.get(conv_id)
+        if not rec:
+            raise KeyError(f"Conversion not found or expired: {conv_id}")
+        path = self._safe_resolve(self.conversions_dir, rec["filename"])
+        if not path.exists():
+            raise FileNotFoundError(f"Converted WAV file missing: {conv_id}")
+        return path, rec
+
     def delete_voice(self, voice_id: str) -> None:
         _validate_id(voice_id)
         with self._lock:
@@ -299,8 +679,20 @@ class StudioStore:
                 raise KeyError(f"Voice not found: {voice_id}")
 
             audio_path = self._safe_resolve(self.voices_dir, target["audio_filename"])
-            if audio_path.exists():
-                audio_path.unlink()
+            audio_path.unlink(missing_ok=True)
+
+            if target.get("original_audio_filename"):
+                orig_path = self._safe_resolve(self.voices_dir, target["original_audio_filename"])
+                orig_path.unlink(missing_ok=True)
+
+            for snip in target.get("snippets", []):
+                snip_path = self._safe_resolve(self.snippets_dir, snip["audio_filename"])
+                snip_path.unlink(missing_ok=True)
+
+            adapter = target.get("lora_adapter")
+            if adapter and adapter.get("filename"):
+                lora_path = self._safe_resolve(self.lora_dir, adapter["filename"])
+                lora_path.unlink(missing_ok=True)
 
             state["voices"] = [v for v in state["voices"] if v["id"] != voice_id]
             if target.get("is_default") and state["voices"]:

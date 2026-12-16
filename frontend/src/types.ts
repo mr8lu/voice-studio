@@ -5,6 +5,7 @@ export interface EngineStatus {
   device: string;
   idle_seconds: number | null;
   idle_timeout_seconds: number;
+  active_lora?: string | null;
 }
 
 export interface HealthResponse {
@@ -24,6 +25,37 @@ export interface RecordingPrompt {
   text: string;
 }
 
+export interface VoiceSnippet {
+  id: string;
+  label: string;
+  text: string;
+  audio_filename: string;
+  duration_sec: number;
+  sample_rate: number;
+  source_format: string;
+  created_at: string;
+}
+
+export interface LoraAdapterMeta {
+  filename: string;
+  rank: number;
+  alpha: number;
+  steps: number;
+  learning_rate: number;
+  adapter_count: number;
+  trainable_params: number;
+  snippet_count: number;
+  total_audio_sec: number;
+  final_loss: number;
+  best_loss: number;
+  elapsed_sec: number;
+  size_kb: number;
+  device: string;
+  enabled: boolean;
+  scale: number;
+  trained_at: string;
+}
+
 export interface VoiceProfile {
   id: string;
   name: string;
@@ -34,8 +66,24 @@ export interface VoiceProfile {
   duration_sec: number;
   sample_rate: number;
   is_default: boolean;
+  enhanced: boolean;
+  original_audio_filename: string | null;
+  snippets: VoiceSnippet[];
+  lora_adapter: LoraAdapterMeta | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface AudioConversion {
+  id: string;
+  original_name: string;
+  download_name: string;
+  filename: string;
+  duration_sec: number;
+  sample_rate: number;
+  size_bytes: number;
+  waveform: WaveformData;
+  created_at: string;
 }
 
 export interface EditRegion {
@@ -94,11 +142,15 @@ export interface WaveformData {
 
 export interface StudioJob {
   id: string;
-  kind: "generate" | "word_edit";
+  kind: "generate" | "word_edit" | "lora_train";
   status: "queued" | "running" | "completed" | "failed";
   message: string;
   meta: Record<string, unknown>;
-  result: { take?: AudioTake } | null;
+  result: {
+    take?: AudioTake;
+    voice?: VoiceProfile;
+    lora_adapter?: LoraAdapterMeta;
+  } | null;
   error: string | null;
   created_at: string;
   started_at: string | null;

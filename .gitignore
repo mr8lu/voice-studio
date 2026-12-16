@@ -19,6 +19,7 @@ wheels/
 *.wav
 *.mp3
 *.m4a
+*.caf
 *.aac
 *.flac
 *.ogg
@@ -28,6 +29,10 @@ wheels/
 *.aiff
 *.mp4
 *.mov
+
+# Trained LoRA adapters / model checkpoints
+*.pt
+*.safetensors
 
 # Local studio runtime data (profiles, takes, stitched exports)
 studio_data/

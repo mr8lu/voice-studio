@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { AudioTake, ScriptChunk, ScriptProject, StudioJob, VoiceProfile } from "../types";
 import { formatSec } from "./WaveformEditor";
@@ -29,6 +29,11 @@ export function ScriptStudioView({
   const [newProjName, setNewProjName] = useState("");
   const [newProjScript, setNewProjScript] = useState("");
   const [newProjVoiceId, setNewProjVoiceId] = useState(voices[0]?.id ?? "");
+  const [quickImportFile, setQuickImportFile] = useState<File | null>(null);
+  const [quickImportRefText, setQuickImportRefText] = useState("");
+  const [quickImportDragOver, setQuickImportDragOver] = useState(false);
+  const [quickImporting, setQuickImporting] = useState(false);
+  const quickImportRef = useRef<HTMLInputElement | null>(null);
 
   const [newLineText, setNewLineText] = useState("");
   const [stitching, setStitching] = useState(false);
@@ -166,6 +171,33 @@ export function ScriptStudioView({
     }
   };
 
+  const handleQuickImportVoice = async () => {
+    if (!quickImportFile || !quickImportRefText.trim()) {
+      onError("Drop an iOS .m4a/audio file and enter its spoken transcript.");
+      return;
+    }
+    setQuickImporting(true);
+    try {
+      const form = new FormData();
+      const label = quickImportFile.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ") || "Imported Voice";
+      form.append("name", label);
+      form.append("ref_text", quickImportRefText.trim());
+      form.append("description", "Imported from iOS .m4a / audio in Script Studio");
+      form.append("tags", "Imported");
+      form.append("is_default", "false");
+      form.append("audio", quickImportFile);
+      const { voice } = await api.createVoice(form);
+      setQuickImportFile(null);
+      setQuickImportRefText("");
+      await onRefresh();
+      setNewProjVoiceId(voice.id);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to import voice audio.");
+    } finally {
+      setQuickImporting(false);
+    }
+  };
+
   const readyCount = project ? project.chunks.filter((c) => Boolean(c.active_take_id)).length : 0;
 
   return (
@@ -230,11 +262,86 @@ export function ScriptStudioView({
                 {voices.map((v) => (
                   <option key={v.id} value={v.id}>
                     {v.name}
+                    {v.lora_adapter?.enabled ? " (LoRA Active)" : ""}
                   </option>
                 ))}
               </select>
             </div>
           </div>
+
+          <div className="card-subtle stack">
+            <div className="row-between">
+              <strong style={{ fontSize: "13px" }}>Or drop an iOS Voice Memo (.m4a) to create a Voice Clone</strong>
+              {quickImportFile && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setQuickImportFile(null);
+                    setQuickImportRefText("");
+                  }}
+                >
+                  Clear File
+                </button>
+              )}
+            </div>
+            <div
+              className={`dropzone${quickImportDragOver ? " drag-over" : ""}`}
+              style={{ padding: "12px 14px" }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setQuickImportDragOver(true);
+              }}
+              onDragLeave={() => setQuickImportDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setQuickImportDragOver(false);
+                const f = e.dataTransfer.files?.[0];
+                if (f) setQuickImportFile(f);
+              }}
+              onClick={() => quickImportRef.current?.click()}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  quickImportRef.current?.click();
+                }
+              }}
+            >
+              <input
+                ref={quickImportRef}
+                type="file"
+                accept=".m4a,.caf,.aac,.wav,.mp3,.flac,.ogg,.aif,.aiff,.webm,audio/*"
+                style={{ display: "none" }}
+                onChange={(e) => setQuickImportFile(e.target.files?.[0] ?? null)}
+              />
+              <div className="dropzone-title" style={{ fontSize: "13px" }}>
+                {quickImportFile
+                  ? `Selected: ${quickImportFile.name}`
+                  : "Drop iOS .m4a / audio clip here to auto-convert to 24 kHz WAV"}
+              </div>
+            </div>
+            {quickImportFile && (
+              <div className="row">
+                <input
+                  className="input"
+                  placeholder="Exact spoken transcript of the dropped audio clip..."
+                  value={quickImportRefText}
+                  onChange={(e) => setQuickImportRefText(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={quickImporting}
+                  onClick={() => void handleQuickImportVoice()}
+                >
+                  {quickImporting ? "Converting..." : "Convert & Select Voice"}
+                </button>
+              </div>
+            )}
+          </div>
+
           <div className="field">
             <label htmlFor="new-proj-script">Script Lines (one paragraph per line = one audio part)</label>
             <textarea
