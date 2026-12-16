@@ -8,14 +8,77 @@ export interface EngineStatus {
   active_lora?: string | null;
 }
 
+export interface SpeechStatus {
+  available: boolean;
+  engine: string;
+  reason?: string;
+}
+
+export interface HardwareProfile {
+  os_name: string;
+  os_version: string;
+  arch: string;
+  chip: string;
+  cpu_cores: number;
+  accelerator: string;
+  memory_gb: number;
+  memory_kind: string;
+  tier: string;
+  ideal_min_ref_sec: number;
+  ideal_max_ref_sec: number;
+  max_safe_ref_sec: number;
+  max_safe_edit_sec: number;
+  max_snippet_sec: number;
+  max_lora_steps: number;
+  recommended_lora_rank: number;
+  recommended_lora_steps: number;
+}
+
+export interface SystemLimits {
+  max_safe_ref_sec: number;
+  ideal_min_ref_sec: number;
+  ideal_max_ref_sec: number;
+  max_safe_edit_sec: number;
+  max_snippet_sec: number;
+  max_lora_steps: number;
+  recommended_lora_rank: number;
+  recommended_lora_steps: number;
+}
+
 export interface HealthResponse {
   status: string;
   engine: EngineStatus;
+  speech?: SpeechStatus;
+  hardware?: HardwareProfile;
+  limits?: SystemLimits;
   counts: {
     voices: number;
     takes: number;
     projects: number;
   };
+}
+
+export interface WordSegment {
+  text: string;
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface RecommendedCrop {
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  text: string;
+  reason: string;
+}
+
+export interface TranscriptionResult {
+  text: string;
+  locale: string;
+  duration_sec: number;
+  segments: WordSegment[];
+  engine: string;
+  recommended_crop: RecommendedCrop | null;
 }
 
 export interface RecordingPrompt {
@@ -158,4 +221,4 @@ export interface StudioJob {
   elapsed_sec: number;
 }
 
-export type ActiveTab = "library" | "finetune" | "scripts" | "quick";
+export type ActiveTab = "library" | "quick" | "scripts" | "finetune";

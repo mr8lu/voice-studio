@@ -429,6 +429,7 @@ class StudioStore:
         text: str,
         label: str = "",
         source_format: str = ".wav",
+        max_duration_sec: float | None = None,
     ) -> dict[str, Any]:
         """Add a short training/style snippet (auto-converting .m4a/.caf/etc. to 24 kHz WAV) to a voice."""
         _validate_id(voice_id)
@@ -441,16 +442,17 @@ class StudioStore:
         dst_path = self._safe_resolve(self.snippets_dir, filename)
         duration, sr, _ch = convert_to_wav(source_audio_path, dst_path, target_sr=24000)
 
+        max_allowed = float(max_duration_sec if max_duration_sec is not None else self.MAX_SNIPPET_SEC)
         if duration < self.MIN_SNIPPET_SEC:
             dst_path.unlink(missing_ok=True)
             raise ValueError(
                 f"Snippet is too short ({duration:.2f}s). Keep snippets between 6 and 12 seconds "
                 f"(minimum {self.MIN_SNIPPET_SEC:.0f}s)."
             )
-        if duration > self.MAX_SNIPPET_SEC:
+        if duration > max_allowed:
             dst_path.unlink(missing_ok=True)
             raise ValueError(
-                f"Snippet is too long ({duration:.1f}s). Keep voice snippets <= {self.MAX_SNIPPET_SEC:.1f}s "
+                f"Snippet is too long ({duration:.1f}s). Keep voice snippets <= {max_allowed:.1f}s "
                 "(ideal: 6-12s) for clean F5-TTS and LoRA alignment."
             )
 

@@ -1,11 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import type { AudioTake, EditRegion, StudioJob, VoiceProfile, WaveformData } from "../types";
+import type {
+  AudioTake,
+  EditRegion,
+  StudioJob,
+  SystemLimits,
+  VoiceProfile,
+  WaveformData,
+  WordSegment,
+} from "../types";
 import { WaveformEditor, formatSec } from "./WaveformEditor";
 
 interface WordFineTunerViewProps {
   takes: AudioTake[];
   voices: VoiceProfile[];
+  limits: SystemLimits;
+  speechAvailable: boolean;
   selectedTakeId: string | null;
   onSelectTake: (takeId: string) => void;
   onJobCreated: (job: StudioJob) => void;
@@ -13,9 +23,28 @@ interface WordFineTunerViewProps {
   isBusy: boolean;
 }
 
+function mergeOverlappingRegions(regions: EditRegion[]): EditRegion[] {
+  if (regions.length <= 1) return regions;
+  const sorted = [...regions].sort((a, b) => a.start_sec - b.start_sec);
+  const merged: EditRegion[] = [{ ...sorted[0] }];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const cur = sorted[i];
+    if (cur.start_sec <= prev.end_sec + 0.08) {
+      prev.end_sec = Number(Math.max(prev.end_sec, cur.end_sec).toFixed(3));
+      prev.fix_duration_sec = null;
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged;
+}
+
 export function WordFineTunerView({
   takes,
   voices,
+  limits,
+  speechAvailable,
   selectedTakeId,
   onSelectTake,
   onJobCreated,
@@ -29,6 +58,8 @@ export function WordFineTunerView({
   );
 
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
+  const [wordSegments, setWordSegments] = useState<WordSegment[]>([]);
+  const [detectingWords, setDetectingWords] = useState(false);
   const [regions, setRegions] = useState<EditRegion[]>([]);
   const [activeRegionIdx, setActiveRegionIdx] = useState(0);
   const [targetText, setTargetText] = useState("");
@@ -38,15 +69,20 @@ export function WordFineTunerView({
   const [promoteToChunk, setPromoteToChunk] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
+  const durationSec = waveform?.duration_sec ?? selectedTake?.duration_sec ?? 0;
+  const exceedsHardwareEditCap = durationSec > limits.max_safe_edit_sec;
+
   useEffect(() => {
     if (!selectedTake) {
       setWaveform(null);
+      setWordSegments([]);
       setRegions([]);
       setTargetText("");
       return;
     }
     setTargetText(selectedTake.text);
     setRegions([]);
+    setWordSegments([]);
     setActiveRegionIdx(0);
     setSeedInput("");
 
@@ -59,12 +95,25 @@ export function WordFineTunerView({
       .catch((err) => {
         if (active) onError(err instanceof Error ? err.message : "Failed to load waveform.");
       });
+
+    if (speechAvailable && selectedTake.duration_sec <= limits.max_safe_edit_sec) {
+      setDetectingWords(true);
+      void api
+        .transcribeTake(selectedTake.id)
+        .then((res) => {
+          if (active) setWordSegments(res.transcription.segments ?? []);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setDetectingWords(false);
+        });
+    }
+
     return () => {
       active = false;
     };
-  }, [selectedTake?.id]);
+  }, [selectedTake?.id, speechAvailable, limits.max_safe_edit_sec]);
 
-  // Related revisions (parent or siblings sharing the same source/chunk)
   const relatedRevisions = useMemo(() => {
     if (!selectedTake) return [];
     const rootId = selectedTake.source_take_id ?? selectedTake.id;
@@ -76,13 +125,46 @@ export function WordFineTunerView({
 
   const handleCreateRegion = (startSec: number, endSec: number) => {
     setRegions((prev) => {
-      const next = [...prev, { start_sec: startSec, end_sec: endSec, fix_duration_sec: null }].sort(
-        (a, b) => a.start_sec - b.start_sec,
-      );
-      const idx = next.findIndex((r) => r.start_sec === startSec && r.end_sec === endSec);
+      const next = mergeOverlappingRegions([
+        ...prev,
+        { start_sec: Number(startSec.toFixed(3)), end_sec: Number(endSec.toFixed(3)), fix_duration_sec: null },
+      ]);
+      const idx = next.findIndex((r) => startSec >= r.start_sec - 0.05 && endSec <= r.end_sec + 0.05);
       setActiveRegionIdx(Math.max(0, idx));
       return next;
     });
+  };
+
+  const isWordSelected = (seg: WordSegment) => {
+    const mid = (seg.start_sec + seg.end_sec) / 2;
+    return regions.some((r) => mid >= r.start_sec && mid <= r.end_sec);
+  };
+
+  const handleToggleWordChip = (seg: WordSegment) => {
+    const pad = 0.045;
+    const wStart = Number(Math.max(0, seg.start_sec - pad).toFixed(3));
+    const wEnd = Number(Math.min(durationSec || seg.end_sec + pad, Math.max(wStart + 0.12, seg.end_sec + pad)).toFixed(3));
+    const mid = (seg.start_sec + seg.end_sec) / 2;
+
+    if (regions.some((r) => mid >= r.start_sec && mid <= r.end_sec)) {
+      setRegions((prev) => prev.filter((r) => !(mid >= r.start_sec && mid <= r.end_sec)));
+      setActiveRegionIdx(0);
+    } else {
+      handleCreateRegion(wStart, wEnd);
+    }
+  };
+
+  const handleDetectWordsManual = async () => {
+    if (!selectedTake) return;
+    setDetectingWords(true);
+    try {
+      const res = await api.transcribeTake(selectedTake.id);
+      setWordSegments(res.transcription.segments ?? []);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Word timestamp detection failed.");
+    } finally {
+      setDetectingWords(false);
+    }
   };
 
   const updateRegion = (idx: number, patch: Partial<EditRegion>) => {
@@ -101,7 +183,7 @@ export function WordFineTunerView({
     e.preventDefault();
     if (!selectedTake) return;
     if (regions.length === 0) {
-      onError("Drag across the waveform to highlight at least one word span before fine-tuning.");
+      onError("Select at least one word or drag across the waveform to highlight a phrase.");
       return;
     }
     const cleanText = targetText.trim();
@@ -122,7 +204,7 @@ export function WordFineTunerView({
       });
       onJobCreated(job);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to start word fine-tuning.");
+      onError(err instanceof Error ? err.message : "Failed to queue word fine-tuning.");
     } finally {
       setSubmitting(false);
     }
@@ -133,10 +215,11 @@ export function WordFineTunerView({
       <div className="stack">
         <div className="page-header">
           <div>
-            <h1 className="page-title">Word Fine-Tuner</h1>
+            <span className="eyebrow">Optional Precision Polish</span>
+            <h1 className="page-title">Enhance Words & Phrases</h1>
             <p className="page-subtitle">
-              No audio takes available yet. Generate a clip in Quick Generate or Script Studio first, then highlight any
-              word to seamlessly re-synthesize it in place.
+              Generate a clip in Quick Generate or Script Studio first, then return here to surgically re-pronounce or
+              replace individual words without altering the surrounding performance.
             </p>
           </div>
         </div>
@@ -150,15 +233,16 @@ export function WordFineTunerView({
     <div className="stack">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Word Fine-Tuner</h1>
+          <span className="eyebrow">Optional Precision Polish</span>
+          <h1 className="page-title">Enhance Words & Phrases</h1>
           <p className="page-subtitle">
-            Drag directly across the waveform to highlight any mispronounced word or phrase. F5-TTS will mask and
-            infill only the highlighted span while keeping the surrounding voice, breath, and pacing intact.
+            Tap any detected word or drag across the waveform to isolate a word or phrase, adjust the wording if
+            needed, and queue an in-place neural infill.
           </p>
         </div>
 
         <div className="field" style={{ minWidth: "280px" }}>
-          <label htmlFor="ft-take-select">Active Audio Take</label>
+          <label htmlFor="ft-take-select">Source Take</label>
           <select
             id="ft-take-select"
             className="select"
@@ -167,36 +251,111 @@ export function WordFineTunerView({
           >
             {takes.map((t) => (
               <option key={t.id} value={t.id}>
-                {t.label || t.id} ({formatSec(t.duration_sec)}) - {t.text.slice(0, 42)}
-                {t.text.length > 42 ? "..." : ""}
+                {t.label || t.id} ({formatSec(t.duration_sec)}) - {t.text.slice(0, 38)}
+                {t.text.length > 38 ? "..." : ""}
               </option>
             ))}
           </select>
         </div>
       </div>
 
+      <div className="step-flow" aria-label="Word Enhancement Workflow">
+        <span className={`step-pill${regions.length === 0 ? " active" : ""}`}>
+          <span className="step-num">1</span> Select Word or Phrase
+        </span>
+        <span>-&gt;</span>
+        <span className={`step-pill${regions.length > 0 ? " active" : ""}`}>
+          <span className="step-num">2</span> Verify Transcript & Defaults
+        </span>
+        <span>-&gt;</span>
+        <span className="step-pill">
+          <span className="step-num">3</span> Queue Fine-Tune
+        </span>
+      </div>
+
+      {exceedsHardwareEditCap && (
+        <div className="banner banner-warning" role="alert">
+          <span>
+            This take is <strong className="mono">{formatSec(durationSec)}</strong>, exceeding your hardware safe edit
+            limit (<strong className="mono">{limits.max_safe_edit_sec}s</strong>). Split long monologues into shorter
+            parts in Script Studio for word-level infilling.
+          </span>
+        </div>
+      )}
+
       <form className="card stack" onSubmit={(e) => void handleSubmitEdit(e)}>
         <div className="row-between">
           <div className="row">
             <strong>{selectedTake.label || selectedTake.id}</strong>
             {voice && <span className="tag tag-primary">{voice.name}</span>}
-            {selectedTake.source_take_id && <span className="tag tag-region">Word-Tuned Revision</span>}
+            <span className="tag mono">{formatSec(durationSec)}</span>
+            {selectedTake.source_take_id && <span className="tag tag-region">Word-Enhanced</span>}
           </div>
           <div className="row">
-            <span className="mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-              Seed {selectedTake.seed} · {selectedTake.nfe_step} steps
-            </span>
             <a className="btn btn-sm" href={api.takeAudioUrl(selectedTake.id)} download={`${selectedTake.id}.wav`}>
               Download WAV
             </a>
           </div>
         </div>
 
+        {/* Step 1A: Clickable Word Chips powered by Apple SpeechAnalyzer */}
+        <div className="card-subtle stack" style={{ gap: "10px" }}>
+          <div className="row-between">
+            <span style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text-secondary)" }}>
+              1. Tap words to isolate (adjacent words merge into a phrase) or drag on the waveform
+            </span>
+            <div className="row">
+              {speechAvailable && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={detectingWords}
+                  onClick={() => void handleDetectWordsManual()}
+                >
+                  {detectingWords ? "Detecting..." : wordSegments.length > 0 ? "Refresh Words" : "Detect Words"}
+                </button>
+              )}
+              {regions.length > 0 && (
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setRegions([])}>
+                  Clear Selection ({regions.length})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {wordSegments.length > 0 ? (
+            <div className="word-chip-cloud" role="group" aria-label="Detected spoken words">
+              {wordSegments.map((seg, i) => {
+                const selected = isWordSelected(seg);
+                return (
+                  <button
+                    key={`${i}-${seg.start_sec}`}
+                    type="button"
+                    className={`word-chip${selected ? " selected" : ""}`}
+                    onClick={() => handleToggleWordChip(seg)}
+                    aria-pressed={selected}
+                  >
+                    <span>{seg.text}</span>
+                    <span className="word-chip-time mono">{seg.start_sec.toFixed(1)}s</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="field-hint">
+              {detectingWords
+                ? "Analyzing word timestamps with macOS SpeechAnalyzer..."
+                : "Drag across the waveform below to highlight the exact word or phrase to regenerate."}
+            </span>
+          )}
+        </div>
+
+        {/* Step 1B: Interactive Waveform */}
         <WaveformEditor
           audioUrl={api.takeAudioUrl(selectedTake.id)}
           peaks={waveform?.peaks ?? []}
-          durationSec={waveform?.duration_sec ?? selectedTake.duration_sec}
-          height={132}
+          durationSec={durationSec}
+          height={128}
           selectable
           regions={regions}
           activeRegionIndex={activeRegionIdx}
@@ -204,121 +363,72 @@ export function WordFineTunerView({
           onSelectRegion={setActiveRegionIdx}
         />
 
-        <div className="card-subtle stack">
+        {regions.length > 0 && (
+          <div className="stack" style={{ gap: "8px" }}>
+            {regions.map((reg, idx) => (
+              <div
+                key={`${idx}-${reg.start_sec}`}
+                className="row-between card-subtle"
+                style={{
+                  padding: "10px 14px",
+                  borderColor: idx === activeRegionIdx ? "var(--region-border)" : "var(--border-subtle)",
+                }}
+                onClick={() => setActiveRegionIdx(idx)}
+              >
+                <div className="row">
+                  <span className="tag tag-region mono">Phrase #{idx + 1}</span>
+                  <label className="row" style={{ fontSize: "12px" }}>
+                    Start
+                    <input
+                      type="number"
+                      step="0.01"
+                      min={0}
+                      max={reg.end_sec - 0.05}
+                      className="input mono"
+                      style={{ width: "82px", padding: "4px 8px", fontSize: "12px" }}
+                      value={reg.start_sec}
+                      onChange={(e) => updateRegion(idx, { start_sec: Number(e.target.value) })}
+                    />
+                  </label>
+                  <label className="row" style={{ fontSize: "12px" }}>
+                    End
+                    <input
+                      type="number"
+                      step="0.01"
+                      min={reg.start_sec + 0.05}
+                      max={durationSec}
+                      className="input mono"
+                      style={{ width: "82px", padding: "4px 8px", fontSize: "12px" }}
+                      value={reg.end_sec}
+                      onChange={(e) => updateRegion(idx, { end_sec: Number(e.target.value) })}
+                    />
+                  </label>
+                  <span className="mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                    ({formatSec(Math.max(0, reg.end_sec - reg.start_sec))})
+                  </span>
+                </div>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => removeRegion(idx)}>
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Step 2: Target Transcript */}
+        <div className="field">
           <div className="row-between">
-            <strong style={{ fontSize: "13px" }}>
-              Highlighted Word Regions ({regions.length})
-            </strong>
-            <div className="row">
+            <label htmlFor="ft-target-text">2. Spoken Transcript (keep as-is to fix pronunciation, or edit words)</label>
+            {targetText !== selectedTake.text && (
               <button
                 type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  const dur = waveform?.duration_sec ?? selectedTake.duration_sec;
-                  const s = Number(Math.max(0, dur * 0.25).toFixed(2));
-                  const e = Number(Math.min(dur, s + Math.min(0.6, dur * 0.2)).toFixed(2));
-                  handleCreateRegion(s, e);
-                }}
+                className="btn btn-sm btn-ghost"
+                onClick={() => setTargetText(selectedTake.text)}
               >
-                + Add Span Manually
+                Reset Text
               </button>
-              {regions.length > 0 && (
-                <button type="button" className="btn btn-sm" onClick={() => setRegions([])}>
-                  Clear All
-                </button>
-              )}
-            </div>
+            )}
           </div>
-
-          {regions.length === 0 ? (
-            <p style={{ margin: 0, fontSize: "13px", color: "var(--text-secondary)" }}>
-              Click and drag on the waveform above to highlight the exact word(s) you want to re-pronounce or replace.
-              Tip: include ~50ms of padding on each side of the word for seamless cross-fading.
-            </p>
-          ) : (
-            <div className="stack" style={{ gap: "8px" }}>
-              {regions.map((reg, idx) => (
-                <div
-                  key={`${idx}-${reg.start_sec}`}
-                  className="row-between card"
-                  style={{
-                    padding: "10px 12px",
-                    borderColor: idx === activeRegionIdx ? "var(--region-border)" : "var(--border-subtle)",
-                  }}
-                  onClick={() => setActiveRegionIdx(idx)}
-                >
-                  <div className="row">
-                    <span className="tag tag-region">Span #{idx + 1}</span>
-                    <label htmlFor={`reg-start-${idx}`} className="row" style={{ fontSize: "12px" }}>
-                      Start (s)
-                      <input
-                        id={`reg-start-${idx}`}
-                        name={`regionStart_${idx}`}
-                        type="number"
-                        step="0.01"
-                        min={0}
-                        max={selectedTake.duration_sec}
-                        className="input mono"
-                        style={{ width: "86px", padding: "4px 6px" }}
-                        value={reg.start_sec}
-                        onChange={(e) => updateRegion(idx, { start_sec: Number(e.target.value) })}
-                      />
-                    </label>
-                    <label htmlFor={`reg-end-${idx}`} className="row" style={{ fontSize: "12px" }}>
-                      End (s)
-                      <input
-                        id={`reg-end-${idx}`}
-                        name={`regionEnd_${idx}`}
-                        type="number"
-                        step="0.01"
-                        min={0}
-                        max={selectedTake.duration_sec}
-                        className="input mono"
-                        style={{ width: "86px", padding: "4px 6px" }}
-                        value={reg.end_sec}
-                        onChange={(e) => updateRegion(idx, { end_sec: Number(e.target.value) })}
-                      />
-                    </label>
-                    <label
-                      htmlFor={`reg-len-${idx}`}
-                      className="row"
-                      style={{ fontSize: "12px" }}
-                      title="Leave blank to keep original word duration"
-                    >
-                      New Len (s, opt)
-                      <input
-                        id={`reg-len-${idx}`}
-                        name={`regionFixDuration_${idx}`}
-                        type="number"
-                        step="0.05"
-                        min={0.05}
-                        max={10}
-                        placeholder={(reg.end_sec - reg.start_sec).toFixed(2)}
-                        className="input mono"
-                        style={{ width: "86px", padding: "4px 6px" }}
-                        value={reg.fix_duration_sec ?? ""}
-                        onChange={(e) =>
-                          updateRegion(idx, {
-                            fix_duration_sec: e.target.value === "" ? null : Number(e.target.value),
-                          })
-                        }
-                      />
-                    </label>
-                  </div>
-                  <button type="button" className="btn btn-sm btn-danger" onClick={() => removeRegion(idx)}>
-                    Remove
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="field">
-          <label htmlFor="ft-target-text">
-            Target Full Transcript (keep surrounding words identical; tweak spelling, punctuation, or wording inside the
-            highlighted span)
-          </label>
           <textarea
             id="ft-target-text"
             className="textarea"
@@ -328,113 +438,125 @@ export function WordFineTunerView({
           />
         </div>
 
-        <div className="row-between">
-          <div className="row">
-            <div className="field">
-              <label>Quality / Compute Preset</label>
-              <div className="segmented">
-                {[
-                  { label: "Fast (16)", steps: 16 },
-                  { label: "Balanced (24)", steps: 24 },
-                  { label: "Studio (32)", steps: 32 },
-                ].map((preset) => (
-                  <button
-                    key={preset.steps}
-                    type="button"
-                    className={nfeStep === preset.steps ? "active" : ""}
-                    onClick={() => setNfeStep(preset.steps)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
+        {/* Step 2B: Collapsible Sensible Defaults */}
+        <details className="disclosure">
+          <summary>
+            <span>Configuration · Defaults ({nfeStep} steps · CFG {cfgStrength.toFixed(1)})</span>
+            <span className="mono" style={{ fontSize: "11.5px" }}>Adjust</span>
+          </summary>
+          <div className="disclosure-body">
+            <div className="row" style={{ gap: "18px" }}>
+              <div className="field">
+                <label>Synthesis Quality</label>
+                <div className="segmented">
+                  {[
+                    { label: "Fast (16)", steps: 16 },
+                    { label: "Balanced (24)", steps: 24 },
+                    { label: "Studio (32)", steps: 32 },
+                  ].map((p) => (
+                    <button
+                      key={p.steps}
+                      type="button"
+                      className={nfeStep === p.steps ? "active" : ""}
+                      onClick={() => setNfeStep(p.steps)}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="field" style={{ width: "100px" }}>
+                <label htmlFor="ft-cfg">Guidance</label>
+                <input
+                  id="ft-cfg"
+                  type="number"
+                  step="0.1"
+                  min={0.5}
+                  max={5.0}
+                  className="input mono"
+                  value={cfgStrength}
+                  onChange={(e) => setCfgStrength(Number(e.target.value))}
+                />
+              </div>
+
+              <div className="field" style={{ width: "110px" }}>
+                <label htmlFor="ft-seed">Seed</label>
+                <input
+                  id="ft-seed"
+                  className="input mono"
+                  placeholder="Random"
+                  value={seedInput}
+                  onChange={(e) => setSeedInput(e.target.value)}
+                />
               </div>
             </div>
 
-            <div className="field" style={{ width: "110px" }}>
-              <label htmlFor="ft-seed">Seed (optional)</label>
-              <input
-                id="ft-seed"
-                className="input mono"
-                placeholder="Random"
-                value={seedInput}
-                onChange={(e) => setSeedInput(e.target.value)}
-              />
-            </div>
-
-            <div className="field" style={{ width: "110px" }}>
-              <label htmlFor="ft-cfg">CFG Strength</label>
-              <input
-                id="ft-cfg"
-                type="number"
-                step="0.1"
-                min={0.5}
-                max={5}
-                className="input mono"
-                value={cfgStrength}
-                onChange={(e) => setCfgStrength(Number(e.target.value))}
-              />
-            </div>
-          </div>
-
-          <div className="row">
-            {selectedTake.chunk_id && (
+            {selectedTake.project_id && selectedTake.chunk_id && (
               <label className="row" style={{ fontSize: "13px", cursor: "pointer" }}>
                 <input
                   type="checkbox"
                   checked={promoteToChunk}
                   onChange={(e) => setPromoteToChunk(e.target.checked)}
                 />
-                Promote to Script Line
+                Automatically set enhanced take as active in Script Studio
               </label>
             )}
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={submitting || isBusy || regions.length === 0}
-            >
-              {submitting ? "Queueing..." : "Fine-Tune Highlighted Words"}
-            </button>
           </div>
+        </details>
+
+        {/* Step 3: Queue Action */}
+        <div className="row-between">
+          <span className="field-hint">
+            Unselected audio remains bit-identical; only highlighted spans are re-synthesized.
+          </span>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={submitting || isBusy || regions.length === 0 || exceedsHardwareEditCap}
+          >
+            {submitting ? "Queueing..." : "Queue Word Fine-Tune"}
+          </button>
         </div>
       </form>
 
       {relatedRevisions.length > 1 && (
         <section className="card stack">
-          <h2 style={{ margin: 0, fontSize: "16px" }}>Revisions & A/B Compare ({relatedRevisions.length})</h2>
+          <div className="row-between">
+            <h2 style={{ margin: 0, fontSize: "15px", fontWeight: 650 }}>
+              Revision History ({relatedRevisions.length})
+            </h2>
+            <span className="field-hint">Compare original and word-enhanced takes</span>
+          </div>
           <div className="stack" style={{ gap: "10px" }}>
             {relatedRevisions.map((rev) => {
               const isCurrent = rev.id === selectedTake.id;
               return (
                 <div
                   key={rev.id}
-                  className="card-subtle row-between"
+                  className="card-subtle stack"
                   style={{
+                    gap: "8px",
                     borderColor: isCurrent ? "var(--accent)" : "var(--border-subtle)",
                   }}
                 >
-                  <div className="stack" style={{ gap: "4px", flex: 1 }}>
+                  <div className="row-between">
                     <div className="row">
                       <strong style={{ fontSize: "13px" }}>{rev.label || rev.id}</strong>
-                      {isCurrent && <span className="tag tag-primary">Inspecting</span>}
-                      {rev.edit_regions.length > 0 && (
-                        <span className="tag tag-region">
-                          Edited {rev.edit_regions.map((r) => `${r.start_sec.toFixed(2)}-${r.end_sec.toFixed(2)}s`).join(", ")}
-                        </span>
+                      {rev.source_take_id ? (
+                        <span className="tag tag-region">Enhanced ({rev.edit_regions.length})</span>
+                      ) : (
+                        <span className="tag">Original</span>
                       )}
-                      <span className="mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                        {formatSec(rev.duration_sec)} · Seed {rev.seed}
-                      </span>
+                      <span className="tag mono">{formatSec(rev.duration_sec)}</span>
                     </div>
-                    <div style={{ fontSize: "13px", color: "var(--text-secondary)" }}>{rev.text}</div>
-                  </div>
-                  <div className="row">
-                    <audio controls src={api.takeAudioUrl(rev.id)} style={{ height: "32px", maxWidth: "240px" }} />
                     {!isCurrent && (
                       <button type="button" className="btn btn-sm" onClick={() => onSelectTake(rev.id)}>
-                        Open in Editor
+                        Load in Editor
                       </button>
                     )}
                   </div>
+                  <audio controls src={api.takeAudioUrl(rev.id)} style={{ width: "100%", height: "34px" }} />
                 </div>
               );
             })}

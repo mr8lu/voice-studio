@@ -24,7 +24,15 @@ from .audio_utils import (
     inspect_audio,
     stitch_wav_files,
 )
-from .engine import PROJECT_ROOT, EditRegion, VoiceEngine
+from .engine import (
+    IDEAL_MAX_REF_SEC,
+    PROJECT_ROOT,
+    EditRegion,
+    VoiceEngine,
+    validate_reference_duration,
+)
+from .hardware_limits import HardwareLimits, get_hardware_limits
+from .speech_native import get_speech_status, transcribe_audio_native
 from .store import RECORDING_PROMPTS, StudioStore
 
 logger = logging.getLogger(__name__)
@@ -52,6 +60,20 @@ class VoiceEnhanceAudioRequest(BaseModel):
     target_rms: float = Field(default=0.09, ge=0.02, le=0.25)
     from_original: bool = True
     new_ref_text: str | None = None
+    auto_transcribe: bool = False
+    locale: str = Field(default="en-US", min_length=2, max_length=24)
+
+
+class VoiceTranscribeRequest(BaseModel):
+    locale: str = Field(default="en-US", min_length=2, max_length=24)
+    start_sec: float | None = Field(default=None, ge=0.0)
+    end_sec: float | None = Field(default=None, gt=0.0)
+    apply: bool = False
+
+
+class VoiceAutoPrepareRequest(BaseModel):
+    locale: str = Field(default="en-US", min_length=2, max_length=24)
+    apply_dsp: bool = True
 
 
 class MergeSnippetsRequest(BaseModel):
@@ -238,10 +260,16 @@ def create_app(
     store: StudioStore | None = None,
     engine: VoiceEngine | None = None,
     frontend_dist: Path | None = None,
+    transcribe_fn: Callable[..., dict[str, Any]] | None = None,
+    speech_status_fn: Callable[..., dict[str, Any]] | None = None,
+    hardware_limits_fn: Callable[[], HardwareLimits] | None = None,
 ) -> FastAPI:
     studio_store = store or StudioStore()
     voice_engine = engine or VoiceEngine(idle_timeout_seconds=300.0)
     jobs = JobManager(voice_engine)
+    run_transcribe = transcribe_fn or transcribe_audio_native
+    run_speech_status = speech_status_fn or get_speech_status
+    get_hw_limits = hardware_limits_fn or get_hardware_limits
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -259,6 +287,8 @@ def create_app(
             "http://127.0.0.1:5173",
             "http://localhost:8000",
             "http://127.0.0.1:8000",
+            "http://localhost:8765",
+            "http://127.0.0.1:8765",
         ],
         allow_methods=["*"],
         allow_headers=["*"],
@@ -272,9 +302,22 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        hw = get_hw_limits()
         return {
             "status": "ok",
             "engine": voice_engine.status(),
+            "speech": run_speech_status(),
+            "hardware": hw.to_dict(),
+            "limits": {
+                "max_safe_ref_sec": hw.max_safe_ref_sec,
+                "ideal_min_ref_sec": hw.ideal_min_ref_sec,
+                "ideal_max_ref_sec": hw.ideal_max_ref_sec,
+                "max_safe_edit_sec": hw.max_safe_edit_sec,
+                "max_snippet_sec": hw.max_snippet_sec,
+                "max_lora_steps": hw.max_lora_steps,
+                "recommended_lora_rank": hw.recommended_lora_rank,
+                "recommended_lora_steps": hw.recommended_lora_steps,
+            },
             "counts": {
                 "voices": len(studio_store.list_voices()),
                 "takes": len(studio_store.list_takes()),
@@ -302,11 +345,13 @@ def create_app(
     @app.post("/api/voices", status_code=201)
     async def create_voice(
         name: Annotated[str, Form()],
-        ref_text: Annotated[str, Form()],
         audio: Annotated[UploadFile, File()],
+        ref_text: Annotated[str, Form()] = "",
         description: Annotated[str, Form()] = "",
         tags: Annotated[str, Form()] = "",
         is_default: Annotated[bool, Form()] = False,
+        auto_crop: Annotated[bool, Form()] = False,
+        locale: Annotated[str, Form()] = "en-US",
     ) -> dict[str, Any]:
         suffix = Path(audio.filename or "recording.wav").suffix.lower() or ".wav"
         if suffix not in SUPPORTED_UPLOAD_EXTENSIONS:
@@ -322,13 +367,40 @@ def create_app(
             raise HTTPException(status_code=413, detail="Audio file exceeds the 50 MB limit.")
 
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+        auto_transcribed = False
+        auto_cropped = False
+        stt_result: dict[str, Any] | None = None
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_in = Path(tmp_dir) / f"upload{suffix}"
             tmp_in.write_bytes(raw_bytes)
+
+            resolved_text = ref_text.strip()
+            if not resolved_text or auto_crop:
+                try:
+                    stt_result = run_transcribe(tmp_in, locale=locale)
+                except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
+                    if not resolved_text:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Reference transcript is empty and auto-transcription failed: {exc}",
+                        ) from exc
+                    logger.warning("Auto-transcribe skipped during voice import: %s", exc)
+
+                if not resolved_text:
+                    detected = str((stt_result or {}).get("text", "")).strip()
+                    if not detected:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="No speech detected during auto-transcription. Please enter the reference transcript manually.",
+                        )
+                    resolved_text = detected
+                    auto_transcribed = True
+
             try:
                 voice = studio_store.create_voice_from_file(
                     name=name,
-                    ref_text=ref_text,
+                    ref_text=resolved_text,
                     source_audio_path=tmp_in,
                     description=description,
                     tags=tag_list,
@@ -336,7 +408,44 @@ def create_app(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"voice": voice}
+
+            if auto_crop and float(voice["duration_sec"]) > IDEAL_MAX_REF_SEC:
+                rec_crop = (stt_result or {}).get("recommended_crop")
+                crop_start = float(rec_crop["start_sec"]) if rec_crop else 0.0
+                crop_end = float(rec_crop["end_sec"]) if rec_crop else min(11.0, float(voice["duration_sec"]))
+                crop_text = str(rec_crop.get("text", "")).strip() if rec_crop else ""
+                try:
+                    voice = studio_store.enhance_voice_audio(
+                        voice["id"],
+                        start_sec=crop_start,
+                        end_sec=crop_end,
+                        highpass_hz=80.0,
+                        denoise_strength=0.35,
+                        trim_silence=True,
+                        target_rms=0.09,
+                        from_original=False,
+                        new_ref_text=crop_text or None,
+                    )
+                    if not crop_text:
+                        try:
+                            re_stt = run_transcribe(studio_store.get_voice_audio_path(voice["id"]), locale=locale)
+                            re_text = str(re_stt.get("text", "")).strip()
+                            if re_text:
+                                voice = studio_store.update_voice(voice["id"], ref_text=re_text)
+                                auto_transcribed = True
+                        except (RuntimeError, ValueError, OSError, KeyError) as exc:
+                            logger.warning("Post-crop auto-transcribe failed: %s", exc)
+                    else:
+                        auto_transcribed = True
+                    auto_cropped = True
+                except ValueError as exc:
+                    logger.warning("Auto-crop skipped during voice import: %s", exc)
+
+        return {
+            "voice": voice,
+            "auto_transcribed": auto_transcribed,
+            "auto_cropped": auto_cropped,
+        }
 
     @app.patch("/api/voices/{voice_id}")
     def update_voice(voice_id: str, payload: VoiceUpdateRequest) -> dict[str, Any]:
@@ -388,7 +497,44 @@ def create_app(
         lora_path = studio_store.get_voice_lora_path(voice_id)
         return lora_path, scale
 
-    # ---------------------- Audio Converter Tool (.m4a -> .wav) ---------------------- #
+    # ---------------------- Native Speech-to-Text & Audio Converter ---------------------- #
+
+    @app.post("/api/tools/transcribe")
+    async def transcribe_audio_tool(
+        audio: Annotated[UploadFile, File()],
+        locale: Annotated[str, Form()] = "en-US",
+        start_sec: Annotated[float | None, Form()] = None,
+        end_sec: Annotated[float | None, Form()] = None,
+    ) -> dict[str, Any]:
+        orig_name = audio.filename or "recording.wav"
+        suffix = Path(orig_name).suffix.lower() or ".wav"
+        if suffix not in SUPPORTED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{suffix}'. Supported: {', '.join(sorted(SUPPORTED_UPLOAD_EXTENSIONS))}",
+            )
+
+        raw_bytes = await audio.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw_bytes) == 0:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Audio file exceeds the 50 MB limit.")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_in = Path(tmp_dir) / f"transcribe{suffix}"
+            tmp_in.write_bytes(raw_bytes)
+            try:
+                result = run_transcribe(
+                    tmp_in,
+                    locale=locale,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"transcription": result}
 
     @app.post("/api/tools/convert-audio", status_code=201)
     async def convert_audio_tool(audio: Annotated[UploadFile, File()]) -> dict[str, Any]:
@@ -460,6 +606,111 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/voices/{voice_id}/transcribe")
+    def transcribe_voice(
+        voice_id: str,
+        payload: VoiceTranscribeRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload or VoiceTranscribeRequest()
+        try:
+            path = studio_store.get_voice_audio_path(voice_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            result = run_transcribe(
+                path,
+                locale=req.locale,
+                start_sec=req.start_sec,
+                end_sec=req.end_sec,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        updated_voice: dict[str, Any] | None = None
+        detected_text = str(result.get("text", "")).strip()
+        if req.apply and detected_text:
+            updated_voice = studio_store.update_voice(voice_id, ref_text=detected_text)
+
+        return {"transcription": result, "voice": updated_voice}
+
+    @app.post("/api/voices/{voice_id}/auto-prepare")
+    def auto_prepare_voice(
+        voice_id: str,
+        payload: VoiceAutoPrepareRequest | None = None,
+    ) -> dict[str, Any]:
+        """Auto-transcribe and (if > 12s) crop to the cleanest complete-sentence 8-12s window."""
+        req = payload or VoiceAutoPrepareRequest()
+        try:
+            voice = studio_store.get_voice(voice_id)
+            if not voice:
+                raise HTTPException(status_code=404, detail=f"Voice not found: {voice_id}")
+            path = studio_store.get_voice_audio_path(voice_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            result = run_transcribe(path, locale=req.locale)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        actual_dur = float(result.get("duration_sec") or voice["duration_sec"])
+        rec_crop = result.get("recommended_crop")
+        cropped = False
+
+        if actual_dur > IDEAL_MAX_REF_SEC:
+            crop_start = float(rec_crop["start_sec"]) if rec_crop else 0.0
+            crop_end = float(rec_crop["end_sec"]) if rec_crop else min(11.0, actual_dur)
+            crop_text = str((rec_crop or {}).get("text", "")).strip()
+
+            voice = studio_store.enhance_voice_audio(
+                voice_id,
+                start_sec=crop_start,
+                end_sec=crop_end,
+                highpass_hz=80.0 if req.apply_dsp else 0.0,
+                denoise_strength=0.35 if req.apply_dsp else 0.0,
+                trim_silence=req.apply_dsp,
+                target_rms=0.09,
+                from_original=False,
+                new_ref_text=crop_text or None,
+            )
+            cropped = True
+
+            if not crop_text:
+                re_path = studio_store.get_voice_audio_path(voice_id)
+                re_stt = run_transcribe(re_path, locale=req.locale)
+                re_text = str(re_stt.get("text", "")).strip()
+                if re_text:
+                    voice = studio_store.update_voice(voice_id, ref_text=re_text)
+        else:
+            detected_text = str(result.get("text", "")).strip()
+            if req.apply_dsp:
+                voice = studio_store.enhance_voice_audio(
+                    voice_id,
+                    highpass_hz=80.0,
+                    denoise_strength=0.35,
+                    trim_silence=True,
+                    target_rms=0.09,
+                    from_original=False,
+                    new_ref_text=detected_text or None,
+                )
+            elif detected_text:
+                voice = studio_store.update_voice(voice_id, ref_text=detected_text)
+
+        return {
+            "voice": voice,
+            "transcription": result,
+            "cropped": cropped,
+        }
+
     @app.post("/api/voices/{voice_id}/enhance-audio")
     def enhance_voice_audio(voice_id: str, payload: VoiceEnhanceAudioRequest) -> dict[str, Any]:
         try:
@@ -474,7 +725,18 @@ def create_app(
                 from_original=payload.from_original,
                 new_ref_text=payload.new_ref_text,
             )
-            return {"voice": voice}
+            auto_transcribed = False
+            if payload.auto_transcribe and not (payload.new_ref_text and payload.new_ref_text.strip()):
+                try:
+                    updated_path = studio_store.get_voice_audio_path(voice_id)
+                    stt = run_transcribe(updated_path, locale=payload.locale)
+                    detected = str(stt.get("text", "")).strip()
+                    if detected:
+                        voice = studio_store.update_voice(voice_id, ref_text=detected)
+                        auto_transcribed = True
+                except (RuntimeError, ValueError, OSError, KeyError) as exc:
+                    logger.warning("Post-enhance auto-transcribe failed for %s: %s", voice_id, exc)
+            return {"voice": voice, "auto_transcribed": auto_transcribed}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -495,9 +757,10 @@ def create_app(
     @app.post("/api/voices/{voice_id}/snippets", status_code=201)
     async def add_voice_snippet(
         voice_id: str,
-        text: Annotated[str, Form()],
         audio: Annotated[UploadFile, File()],
+        text: Annotated[str, Form()] = "",
         label: Annotated[str, Form()] = "",
+        locale: Annotated[str, Form()] = "en-US",
     ) -> dict[str, Any]:
         suffix = Path(audio.filename or "snippet.wav").suffix.lower() or ".wav"
         if suffix not in SUPPORTED_UPLOAD_EXTENSIONS:
@@ -515,19 +778,38 @@ def create_app(
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_in = Path(tmp_dir) / f"snippet{suffix}"
             tmp_in.write_bytes(raw_bytes)
+            resolved_text = text.strip()
+            auto_transcribed = False
+            if not resolved_text:
+                try:
+                    stt = run_transcribe(tmp_in, locale=locale)
+                    resolved_text = str(stt.get("text", "")).strip()
+                    auto_transcribed = bool(resolved_text)
+                except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Snippet transcript is empty and auto-transcription failed: {exc}",
+                    ) from exc
+                if not resolved_text:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No speech detected in snippet. Please enter the spoken transcript manually.",
+                    )
             try:
+                hw = get_hw_limits()
                 snippet = studio_store.add_voice_snippet(
                     voice_id,
                     source_audio_path=tmp_in,
-                    text=text,
+                    text=resolved_text,
                     label=label,
                     source_format=suffix,
+                    max_duration_sec=hw.max_snippet_sec,
                 )
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"snippet": snippet, "voice": studio_store.get_voice(voice_id)}
+        return {"snippet": snippet, "voice": studio_store.get_voice(voice_id), "auto_transcribed": auto_transcribed}
 
     @app.get("/api/voices/{voice_id}/snippets/{snippet_id}/audio")
     def get_voice_snippet_audio(voice_id: str, snippet_id: str) -> FileResponse:
@@ -568,6 +850,15 @@ def create_app(
 
     @app.post("/api/voices/{voice_id}/train-lora", status_code=202)
     def train_voice_lora(voice_id: str, payload: TrainLoRARequest) -> dict[str, Any]:
+        hw = get_hw_limits()
+        if payload.steps > hw.max_lora_steps:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Requested {payload.steps} LoRA steps exceeds the safe limit ({hw.max_lora_steps} steps) "
+                    f"for {hw.chip} ({hw.memory_gb:.0f} GB {hw.memory_kind})."
+                ),
+            )
         try:
             voice = studio_store.get_voice(voice_id)
             if not voice:
@@ -578,7 +869,7 @@ def create_app(
         samples: list[tuple[Path, str]] = []
         too_long: list[str] = []
         too_short: list[str] = []
-        max_clip_sec = StudioStore.MAX_SNIPPET_SEC
+        max_clip_sec = hw.max_snippet_sec
         min_clip_sec = StudioStore.MIN_SNIPPET_SEC
 
         if payload.include_primary:
@@ -729,15 +1020,47 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/takes/{take_id}/transcribe")
+    def transcribe_take(
+        take_id: str,
+        payload: VoiceTranscribeRequest | None = None,
+    ) -> dict[str, Any]:
+        """Detect word-level timestamps on a generated take for click-to-highlight word fine-tuning."""
+        req = payload or VoiceTranscribeRequest()
+        try:
+            path = studio_store.get_take_audio_path(take_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            result = run_transcribe(
+                path,
+                locale=req.locale,
+                start_sec=req.start_sec,
+                end_sec=req.end_sec,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return {"transcription": result}
+
     @app.post("/api/generate", status_code=202)
     def generate_audio(payload: GenerateRequest) -> dict[str, Any]:
+        hw = get_hw_limits()
         try:
             voice = studio_store.get_voice(payload.voice_id)
             if not voice:
                 raise HTTPException(status_code=404, detail=f"Voice not found: {payload.voice_id}")
             ref_path = studio_store.get_voice_audio_path(payload.voice_id)
+            validate_reference_duration(ref_path, limits=hw)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         def _work(progress_cb: Callable[[str], None]) -> dict[str, Any]:
             take_id, filename, out_path = studio_store.allocate_take_file()
@@ -788,11 +1111,18 @@ def create_app(
 
     @app.post("/api/takes/{take_id}/edit", status_code=202)
     def fine_tune_take(take_id: str, payload: FineTuneTakeRequest) -> dict[str, Any]:
+        hw = get_hw_limits()
         try:
             source_take = studio_store.get_take(take_id)
             if not source_take:
                 raise HTTPException(status_code=404, detail=f"Take not found: {take_id}")
             source_path = studio_store.get_take_audio_path(take_id)
+            take_dur, _sr, _ch = inspect_audio(source_path)
+            if take_dur > hw.max_safe_edit_sec:
+                raise ValueError(
+                    f"Source take is too long for word-level fine-tuning ({take_dur:.1f}s; "
+                    f"safe limit for {hw.chip} {hw.memory_gb:.0f} GB is {hw.max_safe_edit_sec:.0f}s)."
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:

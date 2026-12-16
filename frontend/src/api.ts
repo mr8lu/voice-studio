@@ -8,6 +8,7 @@ import type {
   ScriptChunk,
   ScriptProject,
   StudioJob,
+  TranscriptionResult,
   VoiceProfile,
   VoiceSnippet,
   WaveformData,
@@ -38,7 +39,7 @@ export const api = {
 
   listVoices: () => request<{ voices: VoiceProfile[] }>("/api/voices"),
   createVoice: (formData: FormData) =>
-    request<{ voice: VoiceProfile }>("/api/voices", {
+    request<{ voice: VoiceProfile; auto_transcribed?: boolean; auto_cropped?: boolean }>("/api/voices", {
       method: "POST",
       body: formData,
     }),
@@ -62,6 +63,37 @@ export const api = {
   voiceWaveform: (voiceId: string, bins = 180) =>
     request<WaveformData>(`/api/voices/${encodeURIComponent(voiceId)}/waveform?bins=${bins}`),
 
+  transcribeAudioFile: (file: File | Blob, filename = "recording.wav", locale = "en-US") => {
+    const form = new FormData();
+    form.append("audio", file, file instanceof File ? file.name : filename);
+    form.append("locale", locale);
+    return request<{ transcription: TranscriptionResult }>("/api/tools/transcribe", {
+      method: "POST",
+      body: form,
+    });
+  },
+  transcribeVoice: (
+    voiceId: string,
+    payload?: { locale?: string; start_sec?: number | null; end_sec?: number | null; apply?: boolean },
+  ) =>
+    request<{ transcription: TranscriptionResult; voice: VoiceProfile | null }>(
+      `/api/voices/${encodeURIComponent(voiceId)}/transcribe`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
+  autoPrepareVoice: (voiceId: string, payload?: { locale?: string; apply_dsp?: boolean }) =>
+    request<{ voice: VoiceProfile; transcription: TranscriptionResult; cropped: boolean }>(
+      `/api/voices/${encodeURIComponent(voiceId)}/auto-prepare`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
+
   enhanceVoiceAudio: (
     voiceId: string,
     payload: {
@@ -73,13 +105,18 @@ export const api = {
       target_rms?: number;
       from_original?: boolean;
       new_ref_text?: string | null;
+      auto_transcribe?: boolean;
+      locale?: string;
     },
   ) =>
-    request<{ voice: VoiceProfile }>(`/api/voices/${encodeURIComponent(voiceId)}/enhance-audio`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }),
+    request<{ voice: VoiceProfile; auto_transcribed?: boolean }>(
+      `/api/voices/${encodeURIComponent(voiceId)}/enhance-audio`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
   revertVoiceAudio: (voiceId: string) =>
     request<{ voice: VoiceProfile }>(`/api/voices/${encodeURIComponent(voiceId)}/revert-audio`, {
       method: "POST",
@@ -168,6 +205,15 @@ export const api = {
   takeAudioUrl: (takeId: string) => `/api/takes/${encodeURIComponent(takeId)}/audio`,
   takeWaveform: (takeId: string, bins = 280) =>
     request<WaveformData>(`/api/takes/${encodeURIComponent(takeId)}/waveform?bins=${bins}`),
+  transcribeTake: (takeId: string, payload?: { locale?: string }) =>
+    request<{ transcription: TranscriptionResult }>(
+      `/api/takes/${encodeURIComponent(takeId)}/transcribe`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
 
   generate: (payload: {
     voice_id: string;

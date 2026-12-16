@@ -172,8 +172,8 @@ export function ScriptStudioView({
   };
 
   const handleQuickImportVoice = async () => {
-    if (!quickImportFile || !quickImportRefText.trim()) {
-      onError("Drop an iOS .m4a/audio file and enter its spoken transcript.");
+    if (!quickImportFile) {
+      onError("Drop an audio file first.");
       return;
     }
     setQuickImporting(true);
@@ -182,6 +182,7 @@ export function ScriptStudioView({
       const label = quickImportFile.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ") || "Imported Voice";
       form.append("name", label);
       form.append("ref_text", quickImportRefText.trim());
+      form.append("auto_crop", "true");
       form.append("description", "Imported from iOS .m4a / audio in Script Studio");
       form.append("tags", "Imported");
       form.append("is_default", "false");
@@ -326,7 +327,7 @@ export function ScriptStudioView({
               <div className="row">
                 <input
                   className="input"
-                  placeholder="Exact spoken transcript of the dropped audio clip..."
+                  placeholder="Optional transcript (leave blank to auto-detect & smart-crop via Apple Speech)..."
                   value={quickImportRefText}
                   onChange={(e) => setQuickImportRefText(e.target.value)}
                 />
@@ -336,7 +337,7 @@ export function ScriptStudioView({
                   disabled={quickImporting}
                   onClick={() => void handleQuickImportVoice()}
                 >
-                  {quickImporting ? "Converting..." : "Convert & Select Voice"}
+                  {quickImporting ? "Preparing..." : "Import & Select Voice"}
                 </button>
               </div>
             )}
@@ -565,7 +566,7 @@ export function ScriptStudioView({
                             className="btn btn-sm btn-accent-soft"
                             onClick={() => onOpenFineTuner(activeTake.id)}
                           >
-                            Fine-Tune Words
+                            Enhance Words
                           </button>
                         </>
                       )}

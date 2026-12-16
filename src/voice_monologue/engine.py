@@ -14,6 +14,8 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+from .hardware_limits import HardwareLimits, get_hardware_limits
+
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -23,6 +25,33 @@ DEFAULT_REF_TEXT = (
     "Then you see where shortcuts weaken the whole thing, "
     "and only what truly holds earns respect."
 )
+
+# Backwards-compatible defaults derived dynamically from current OS/hardware limits
+IDEAL_MIN_REF_SEC = 6.0
+IDEAL_MAX_REF_SEC = 12.0
+
+
+def validate_reference_duration(
+    ref_path: str | Path,
+    *,
+    max_sec: float | None = None,
+    limits: HardwareLimits | None = None,
+) -> float:
+    """Validate reference audio duration against dynamic OS/hardware safety bounds."""
+    hw = limits or get_hardware_limits()
+    cap = float(max_sec if max_sec is not None else hw.max_safe_ref_sec)
+    path = Path(ref_path).resolve()
+    info = sf.info(str(path))
+    duration = float(info.frames) / float(info.samplerate) if info.samplerate > 0 else 0.0
+    if duration <= 0.0:
+        raise ValueError("Reference audio has zero duration.")
+    if duration > cap:
+        raise ValueError(
+            f"Reference audio is too long ({duration:.1f}s) for {hw.chip} ({hw.memory_gb:.0f} GB "
+            f"{hw.memory_kind}, safe limit {cap:.0f}s; ideal {hw.ideal_min_ref_sec:.0f}-{hw.ideal_max_ref_sec:.0f}s). "
+            "Use 'Auto-Prepare (Crop & Transcribe)' to trim this voice to a clean 8-12s clip first."
+        )
+    return duration
 
 
 def format_ref_text(ref_text: str) -> str:
@@ -287,6 +316,7 @@ class VoiceEngine:
         ref_path = Path(ref_file).resolve()
         if not ref_path.exists():
             raise FileNotFoundError(f"Reference audio not found: {ref_path}")
+        validate_reference_duration(ref_path)
         clean_gen = gen_text.strip()
         if not clean_gen:
             raise ValueError("Generation text cannot be empty.")
@@ -371,6 +401,13 @@ class VoiceEngine:
 
         info = sf.info(str(src_path))
         audio_duration = info.frames / info.samplerate if info.samplerate > 0 else 0.0
+        hw = get_hardware_limits()
+        if audio_duration > hw.max_safe_edit_sec:
+            raise ValueError(
+                f"Source take is too long for word-level fine-tuning ({audio_duration:.1f}s; "
+                f"safe limit for {hw.chip} {hw.memory_gb:.0f} GB is {hw.max_safe_edit_sec:.0f}s). "
+                "Split long scripts into shorter parts in Script Studio first."
+            )
         ordered_regions = validate_edit_regions(edit_regions, audio_duration)
 
         with self._lock:

@@ -8,11 +8,25 @@ import type {
   ActiveTab,
   AudioTake,
   EngineStatus,
+  HardwareProfile,
   RecordingPrompt,
   ScriptProject,
+  SpeechStatus,
   StudioJob,
+  SystemLimits,
   VoiceProfile,
 } from "./types";
+
+const FALLBACK_LIMITS: SystemLimits = {
+  max_safe_ref_sec: 18,
+  ideal_min_ref_sec: 6,
+  ideal_max_ref_sec: 12,
+  max_safe_edit_sec: 38,
+  max_snippet_sec: 12.5,
+  max_lora_steps: 150,
+  recommended_lora_rank: 8,
+  recommended_lora_steps: 60,
+};
 
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() => {
@@ -26,6 +40,9 @@ export function App() {
   const [projects, setProjects] = useState<ScriptProject[]>([]);
   const [prompts, setPrompts] = useState<RecordingPrompt[]>([]);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
+  const [hardware, setHardware] = useState<HardwareProfile | null>(null);
+  const [limits, setLimits] = useState<SystemLimits>(FALLBACK_LIMITS);
+  const [speechStatus, setSpeechStatus] = useState<SpeechStatus | null>(null);
   const [jobs, setJobs] = useState<StudioJob[]>([]);
 
   const [selectedTakeId, setSelectedTakeId] = useState<string | null>(null);
@@ -50,6 +67,9 @@ export function App() {
         api.listJobs(),
       ]);
       setEngine(healthRes.engine);
+      if (healthRes.hardware) setHardware(healthRes.hardware);
+      if (healthRes.limits) setLimits(healthRes.limits);
+      if (healthRes.speech) setSpeechStatus(healthRes.speech);
       setVoices(voicesRes.voices);
       setTakes(takesRes.takes);
       setProjects(projectsRes.projects);
@@ -75,7 +95,7 @@ export function App() {
     [jobs],
   );
 
-  // Poll /api/jobs ONLY while at least one job is queued/running (0% idle CPU!)
+  // Poll /api/jobs only while at least one job is queued or running (0% idle CPU)
   useEffect(() => {
     if (activeJobs.length === 0) return;
     const timer = window.setInterval(() => {
@@ -132,6 +152,17 @@ export function App() {
     setActiveTab("finetune");
   };
 
+  const handleOpenFineTunerForVoice = (voiceId: string) => {
+    const matchingTake = takes.find((t) => t.voice_id === voiceId);
+    if (matchingTake) {
+      setSelectedTakeId(matchingTake.id);
+      setActiveTab("finetune");
+    } else {
+      setQuickVoiceId(voiceId);
+      setActiveTab("quick");
+    }
+  };
+
   const handleUseVoiceInQuick = (voiceId: string) => {
     setQuickVoiceId(voiceId);
     setActiveTab("quick");
@@ -156,7 +187,7 @@ export function App() {
             <span className="brand-dot" aria-hidden="true" />
             Voice Studio
           </h1>
-          <p className="brand-subtitle">Local F5-TTS Library & Word Fine-Tuner</p>
+          <p className="brand-subtitle">Local Neural Voice Synthesis</p>
         </div>
 
         <nav className="nav-list">
@@ -165,17 +196,16 @@ export function App() {
             className={`nav-btn${activeTab === "library" ? " active" : ""}`}
             onClick={() => setActiveTab("library")}
           >
-            <span>Voice Library</span>
+            <span>Voices</span>
             <span className="nav-badge tabular">{voices.length}</span>
           </button>
 
           <button
             type="button"
-            className={`nav-btn${activeTab === "finetune" ? " active" : ""}`}
-            onClick={() => setActiveTab("finetune")}
+            className={`nav-btn${activeTab === "quick" ? " active" : ""}`}
+            onClick={() => setActiveTab("quick")}
           >
-            <span>Word Fine-Tuner</span>
-            <span className="nav-badge tabular">{takes.length}</span>
+            <span>Quick Generate</span>
           </button>
 
           <button
@@ -189,41 +219,50 @@ export function App() {
 
           <button
             type="button"
-            className={`nav-btn${activeTab === "quick" ? " active" : ""}`}
-            onClick={() => setActiveTab("quick")}
+            className={`nav-btn${activeTab === "finetune" ? " active" : ""}`}
+            onClick={() => setActiveTab("finetune")}
           >
-            <span>Quick Generate</span>
+            <span>Enhance Words</span>
+            <span className="nav-badge tabular">{takes.length}</span>
           </button>
         </nav>
 
         <div className="sidebar-footer">
           <div className="engine-card" aria-live="polite">
             <div className="engine-header">
-              <strong>F5-TTS Engine</strong>
+              <strong>System</strong>
               <span
                 className={`status-pill${engine?.busy ? " busy" : engine?.loaded ? " loaded" : ""}`}
               >
                 <span className="status-dot" aria-hidden="true" />
-                {engine?.busy ? "Working" : engine?.loaded ? "Loaded" : "Standby"}
+                {engine?.busy ? "Active" : engine?.loaded ? "Ready" : "Standby"}
               </span>
             </div>
 
-            <div style={{ color: "var(--text-secondary)", lineHeight: 1.4 }}>
-              {engine?.loaded ? (
+            <div className="hardware-meta">
+              {hardware ? (
                 <>
-                  Device: <strong className="mono">{engine.device}</strong>
-                  {engine.active_lora && (
-                    <>
-                      <br />
-                      LoRA: <strong className="mono">active</strong>
-                    </>
-                  )}
-                  <br />
-                  Auto-unloads after {Math.round(engine.idle_timeout_seconds / 60)}m idle.
+                  <span>
+                    <strong>{hardware.chip}</strong> ·{" "}
+                    <span className="mono">{hardware.memory_gb} GB</span> {hardware.memory_kind}
+                  </span>
+                  <span className="mono">
+                    Safe cap: {limits.max_safe_ref_sec}s ref · {limits.max_safe_edit_sec}s edit
+                  </span>
                 </>
               ) : (
-                "Weights unloaded (0 MB model RAM). Loads on demand."
+                <span className="mono">Safe cap: {limits.max_safe_ref_sec}s ref</span>
               )}
+              <span>
+                {speechStatus?.available
+                  ? "Apple SpeechAnalyzer ready"
+                  : "Manual transcript mode"}
+              </span>
+              <span style={{ color: "var(--text-muted)" }}>
+                {engine?.loaded
+                  ? `Model on ${engine.device}${engine.active_lora ? " · LoRA" : ""}`
+                  : "0 MB model RAM until needed"}
+              </span>
             </div>
 
             {engine?.loaded && (
@@ -233,17 +272,17 @@ export function App() {
                 disabled={engine.busy}
                 onClick={() => void handleUnloadEngine()}
               >
-                Free Model Memory
+                Release Memory
               </button>
             )}
           </div>
 
           <button
             type="button"
-            className="btn btn-sm"
+            className="btn btn-sm btn-ghost"
             onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
           >
-            {theme === "light" ? "Switch to Dark Theme" : "Switch to Light Theme"}
+            {theme === "light" ? "Dark Appearance" : "Light Appearance"}
           </button>
         </div>
       </aside>
@@ -263,13 +302,12 @@ export function App() {
             <div>
               <strong>
                 {activeJobs[0].kind === "word_edit"
-                  ? "Word Fine-Tuning"
+                  ? "Enhancing Words"
                   : activeJobs[0].kind === "lora_train"
                     ? "Training Voice LoRA"
-                    : "Synthesizing Audio"}
-                :
+                    : "Synthesizing"}
               </strong>{" "}
-              {activeJobs[0].message}
+              · {activeJobs[0].message}
               {activeJobs.length > 1 ? ` (+${activeJobs.length - 1} queued)` : ""}
             </div>
             <span className="mono">{activeJobs[0].elapsed_sec.toFixed(1)}s</span>
@@ -277,29 +315,35 @@ export function App() {
         )}
 
         {loading ? (
-          <div className="card">Loading local Voice Studio workspace...</div>
+          <div className="card">Loading studio workspace...</div>
         ) : (
           <>
             {activeTab === "library" && (
               <VoiceLibraryView
                 voices={voices}
                 prompts={prompts}
+                limits={limits}
+                hardware={hardware}
+                speechAvailable={Boolean(speechStatus?.available)}
                 activeJobs={activeJobs}
                 isBusy={isBusy}
                 onRefresh={refreshAll}
                 onJobCreated={handleJobCreated}
                 onUseVoiceInQuick={handleUseVoiceInQuick}
+                onOpenWordEnhance={handleOpenFineTunerForVoice}
                 onError={setErrorMsg}
               />
             )}
 
-            {activeTab === "finetune" && (
-              <WordFineTunerView
-                takes={takes}
+            {activeTab === "quick" && (
+              <QuickGenerateView
                 voices={voices}
-                selectedTakeId={selectedTakeId}
-                onSelectTake={setSelectedTakeId}
+                takes={takes}
+                limits={limits}
+                initialVoiceId={quickVoiceId}
                 onJobCreated={handleJobCreated}
+                onOpenFineTuner={handleOpenFineTuner}
+                onDeleteTake={handleDeleteTake}
                 onError={setErrorMsg}
                 isBusy={isBusy}
               />
@@ -318,14 +362,15 @@ export function App() {
               />
             )}
 
-            {activeTab === "quick" && (
-              <QuickGenerateView
-                voices={voices}
+            {activeTab === "finetune" && (
+              <WordFineTunerView
                 takes={takes}
-                initialVoiceId={quickVoiceId}
+                voices={voices}
+                limits={limits}
+                speechAvailable={Boolean(speechStatus?.available)}
+                selectedTakeId={selectedTakeId}
+                onSelectTake={setSelectedTakeId}
                 onJobCreated={handleJobCreated}
-                onOpenFineTuner={handleOpenFineTuner}
-                onDeleteTake={handleDeleteTake}
                 onError={setErrorMsg}
                 isBusy={isBusy}
               />

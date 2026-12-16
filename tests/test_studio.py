@@ -675,3 +675,172 @@ def test_clip_length_guardrails_for_snippets_and_lora(tmp_path: Path) -> None:
         assert job["status"] == "completed"
 
 
+def test_dynamic_hardware_limits_scaling_across_tiers() -> None:
+    from voice_monologue.hardware_limits import (
+        compute_hardware_limits,
+        get_hardware_limits,
+    )
+
+    compact_mps = compute_hardware_limits(
+        os_name="macOS",
+        os_version="26.0",
+        arch="arm64",
+        chip="Apple M2",
+        cpu_cores=8,
+        accelerator="mps",
+        memory_gb=8.0,
+        memory_kind="unified",
+    )
+    standard_mps = compute_hardware_limits(
+        os_name="macOS",
+        os_version="26.7",
+        arch="arm64",
+        chip="Apple M5",
+        cpu_cores=10,
+        accelerator="mps",
+        memory_gb=16.0,
+        memory_kind="unified",
+    )
+    pro_mps = compute_hardware_limits(
+        os_name="macOS",
+        os_version="26.7",
+        arch="arm64",
+        chip="Apple M4 Pro",
+        cpu_cores=14,
+        accelerator="mps",
+        memory_gb=32.0,
+        memory_kind="unified",
+    )
+    ultra_mps = compute_hardware_limits(
+        os_name="macOS",
+        os_version="26.7",
+        arch="arm64",
+        chip="Apple M4 Max",
+        cpu_cores=16,
+        accelerator="mps",
+        memory_gb=64.0,
+        memory_kind="unified",
+    )
+
+    assert compact_mps.tier == "compact"
+    assert standard_mps.tier == "standard"
+    assert pro_mps.tier == "pro"
+    assert ultra_mps.tier == "ultra"
+    assert compact_mps.max_safe_ref_sec < standard_mps.max_safe_ref_sec < pro_mps.max_safe_ref_sec < ultra_mps.max_safe_ref_sec
+    assert compact_mps.max_lora_steps < standard_mps.max_lora_steps < pro_mps.max_lora_steps < ultra_mps.max_lora_steps
+
+    live = get_hardware_limits()
+    assert live.memory_gb > 0
+    assert live.max_safe_ref_sec >= live.ideal_max_ref_sec
+
+
+def test_reference_duration_crash_guardrail_on_generate(tmp_path: Path) -> None:
+    from voice_monologue.hardware_limits import get_hardware_limits
+
+    limits = get_hardware_limits()
+    oversized_sec = limits.max_safe_ref_sec + 12.0
+
+    store = StudioStore(tmp_path / "studio_data")
+    engine = FakeVoiceEngine()
+    app = create_app(store=store, engine=engine)
+
+    with TestClient(app) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        health_body = health.json()
+        assert "hardware" in health_body
+        assert "limits" in health_body
+        assert health_body["limits"]["max_safe_ref_sec"] == limits.max_safe_ref_sec
+
+        # Upload a 71s-style long reference recording with auto_crop disabled
+        create_resp = client.post(
+            "/api/voices",
+            data={
+                "name": "Uncropped 80s Tape",
+                "ref_text": "A full seventy second monologue that would exhaust MPS attention memory.",
+                "auto_crop": "false",
+            },
+            files={"audio": ("monologue_71s.wav", _make_wav_bytes(oversized_sec), "audio/wav")},
+        )
+        assert create_resp.status_code == 201
+        vid = create_resp.json()["voice"]["id"]
+
+        # Generating with an uncropped oversized reference must fail fast with HTTP 400 instead of queueing an OOM crash
+        bad_gen = client.post(
+            "/api/generate",
+            json={"voice_id": vid, "text": "Welcome back to 1986."},
+        )
+        assert bad_gen.status_code == 400
+        assert "Auto-Prepare" in bad_gen.json()["detail"] or "exceeds" in bad_gen.json()["detail"].lower()
+
+
+def test_auto_transcribe_smart_crop_and_take_word_segments(tmp_path: Path) -> None:
+    from voice_monologue.speech_native import recommend_reference_crop
+
+    fake_segments = [
+        {"text": "Tonight", "start_sec": 1.0, "end_sec": 1.5},
+        {"text": "on", "start_sec": 1.55, "end_sec": 1.75},
+        {"text": "neon", "start_sec": 1.8, "end_sec": 2.2},
+        {"text": "airwaves", "start_sec": 2.25, "end_sec": 2.9},
+        {"text": "we", "start_sec": 3.0, "end_sec": 3.2},
+        {"text": "ride", "start_sec": 3.25, "end_sec": 3.7},
+        {"text": "into", "start_sec": 3.75, "end_sec": 4.1},
+        {"text": "midnight.", "start_sec": 4.15, "end_sec": 8.6},
+        {"text": "Stay", "start_sec": 10.2, "end_sec": 10.7},
+        {"text": "tuned.", "start_sec": 10.8, "end_sec": 11.4},
+    ]
+
+    def _fake_transcribe(
+        audio_path: Path,
+        *,
+        locale: str = "en-US",
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+    ) -> dict[str, Any]:
+        dur, _sr, _ch = inspect_audio(audio_path)
+        crop = recommend_reference_crop(fake_segments, dur)
+        return {
+            "text": " ".join(s["text"] for s in fake_segments),
+            "locale": locale,
+            "duration_sec": dur,
+            "segments": fake_segments,
+            "engine": "mock-apple-speechanalyzer",
+            "recommended_crop": crop,
+        }
+
+    store = StudioStore(tmp_path / "studio_data")
+    engine = FakeVoiceEngine()
+    app = create_app(store=store, engine=engine, transcribe_fn=_fake_transcribe)
+
+    with TestClient(app) as client:
+        # Create a 22s voice WITHOUT providing ref_text -> auto-transcribes & smart-crops to <= 12s while keeping backup
+        create_resp = client.post(
+            "/api/voices",
+            data={"name": "80s FM Host", "ref_text": "", "auto_crop": "true"},
+            files={"audio": ("host_22s.wav", _make_wav_bytes(22.0), "audio/wav")},
+        )
+        assert create_resp.status_code == 201
+        body = create_resp.json()
+        voice = body["voice"]
+        assert voice["ref_text"] != ""
+        assert voice["duration_sec"] < 14.0
+        assert voice["original_audio_filename"] is not None
+
+        # Generate a take and verify word-chip timestamp extraction via /api/takes/{id}/transcribe
+        gen_resp = client.post(
+            "/api/generate",
+            json={"voice_id": voice["id"], "text": "Tonight on neon airwaves we ride into midnight."},
+        )
+        assert gen_resp.status_code == 202
+        gen_job = _wait_job(client, gen_resp.json()["job"]["id"])
+        assert gen_job["status"] == "completed"
+        take_id = gen_job["result"]["take"]["id"]
+
+        tx_resp = client.post(f"/api/takes/{take_id}/transcribe", json={})
+        assert tx_resp.status_code == 200
+        segments = tx_resp.json()["transcription"]["segments"]
+        assert len(segments) == len(fake_segments)
+        assert segments[0]["text"] == "Tonight"
+
+
+

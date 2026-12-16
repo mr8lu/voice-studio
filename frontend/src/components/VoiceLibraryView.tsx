@@ -1,245 +1,260 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type {
-  AudioConversion,
+  HardwareProfile,
   RecordingPrompt,
   StudioJob,
+  SystemLimits,
+  TranscriptionResult,
   VoiceProfile,
-  WaveformData,
 } from "../types";
 import { WavRecorder } from "../wavRecorder";
 import { VoiceEnhancerDrawer } from "./VoiceEnhancerDrawer";
-import { WaveformEditor, formatSec } from "./WaveformEditor";
+import { formatSec } from "./WaveformEditor";
 
 interface VoiceLibraryViewProps {
   voices: VoiceProfile[];
   prompts: RecordingPrompt[];
+  limits: SystemLimits;
+  hardware: HardwareProfile | null;
+  speechAvailable: boolean;
   activeJobs: StudioJob[];
   isBusy: boolean;
   onRefresh: () => Promise<void>;
   onJobCreated: (job: StudioJob) => void;
   onUseVoiceInQuick: (voiceId: string) => void;
+  onOpenWordEnhance: (voiceId: string) => void;
   onError: (msg: string) => void;
 }
 
 export function VoiceLibraryView({
   voices,
   prompts,
+  limits,
+  hardware,
+  speechAvailable,
   activeJobs,
   isBusy,
   onRefresh,
   onJobCreated,
   onUseVoiceInQuick,
+  onOpenWordEnhance,
   onError,
 }: VoiceLibraryViewProps) {
-  const [waveforms, setWaveforms] = useState<Record<string, { stamp: string; data: WaveformData }>>({});
-  const [showCreator, setShowCreator] = useState(false);
-  const [showConverter, setShowConverter] = useState(false);
-  const [inputMode, setInputMode] = useState<"record" | "upload">("record");
-  const [enhancingVoiceId, setEnhancingVoiceId] = useState<string | null>(null);
+  const [showCreate, setShowCreate] = useState(voices.length === 0);
+  const [mode, setMode] = useState<"upload" | "record">("upload");
 
-  // Quick iOS .m4a -> .wav Converter state
-  const [convDragOver, setConvDragOver] = useState(false);
-  const [converting, setConverting] = useState(false);
-  const [conversion, setConversion] = useState<AudioConversion | null>(null);
-  const [convertedSourceFile, setConvertedSourceFile] = useState<File | null>(null);
-  const convInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Creator form state
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [tags, setTags] = useState("");
-  const [refText, setRefText] = useState(prompts[0]?.text ?? "");
-  const [isDefault, setIsDefault] = useState(false);
-  const [uploadFile, setUploadFile] = useState<File | null>(null);
-  const [uploadDragOver, setUploadDragOver] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const uploadInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Recorder state
-  const recorderRef = useRef<WavRecorder | null>(null);
+  // Step 1: Upload or Record
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [dragOver, setDragOver] = useState(false);
   const [recording, setRecording] = useState(false);
-  const [recLevel, setRecLevel] = useState(0);
-  const [recElapsed, setRecElapsed] = useState(0);
+  const [recordSec, setRecordSec] = useState(0);
+  const [recordLevel, setRecordLevel] = useState(0);
   const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
   const [recordedUrl, setRecordedUrl] = useState<string | null>(null);
+  const [selectedPromptId, setSelectedPromptId] = useState<string>("");
 
-  // Inline edit state
-  const [editingVoiceId, setEditingVoiceId] = useState<string | null>(null);
+  // Step 2: Configure (with sensible hardware defaults)
+  const [name, setName] = useState("");
+  const [refText, setRefText] = useState("");
+  const [tags, setTags] = useState("");
+  const [setAsDefault, setSetAsDefault] = useState(false);
+  const [autoCrop, setAutoCrop] = useState(true);
+  const [loraRank, setLoraRank] = useState(limits.recommended_lora_rank);
+  const [loraSteps, setLoraSteps] = useState(limits.recommended_lora_steps);
+  const loraLr = 0.0001;
+
+  // Live Apple Speech preview
+  const [transcribing, setTranscribing] = useState(false);
+  const [previewStt, setPreviewStt] = useState<TranscriptionResult | null>(null);
+
+  // Step 3: Submit
+  const [submittingAction, setSubmittingAction] = useState<"train" | "save" | null>(null);
+
+  // Collection card actions
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editRefText, setEditRefText] = useState("");
   const [editTags, setEditTags] = useState("");
-  const [editDescription, setEditDescription] = useState("");
+  const [prepVoiceId, setPrepVoiceId] = useState<string | null>(null);
+  const [autoPreparingId, setAutoPreparingId] = useState<string | null>(null);
+  const [quickTrainingId, setQuickTrainingId] = useState<string | null>(null);
 
-  const enhancingVoice = useMemo(
-    () => voices.find((v) => v.id === enhancingVoiceId) ?? null,
-    [voices, enhancingVoiceId],
-  );
-
-  useEffect(() => {
-    if (!refText && prompts.length > 0) {
-      setRefText(prompts[0].text);
-    }
-  }, [prompts, refText]);
+  const recorderRef = useRef<WavRecorder | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    let active = true;
-    voices.forEach((v) => {
-      const stamp = `${v.updated_at}:${v.duration_sec}`;
-      if (waveforms[v.id]?.stamp === stamp) return;
-      void api
-        .voiceWaveform(v.id, 140)
-        .then((wf) => {
-          if (active) {
-            setWaveforms((prev) => ({ ...prev, [v.id]: { stamp, data: wf } }));
-          }
-        })
-        .catch(() => {
-          // ignore waveform fetch failure
-        });
-    });
-    return () => {
-      active = false;
-    };
-  }, [voices, waveforms]);
+    setLoraRank(limits.recommended_lora_rank);
+    setLoraSteps(limits.recommended_lora_steps);
+  }, [limits.recommended_lora_rank, limits.recommended_lora_steps]);
 
-  useEffect(() => {
-    return () => {
-      if (recordedUrl) URL.revokeObjectURL(recordedUrl);
-    };
-  }, [recordedUrl]);
+  const activePrompt = selectedPromptId ? prompts.find((p) => p.id === selectedPromptId) ?? null : null;
+  const prepVoice = prepVoiceId ? voices.find((v) => v.id === prepVoiceId) ?? null : null;
 
-  const handleConvertFile = async (file: File) => {
-    setConverting(true);
+  const runPreviewTranscription = async (blob: File | Blob, filename: string, nextAutoCrop = autoCrop) => {
+    if (!speechAvailable) return;
+    setTranscribing(true);
     try {
-      const res = await api.convertAudio(file);
-      setConversion(res.conversion);
-      setConvertedSourceFile(file);
-    } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to convert audio file to WAV.");
+      const { transcription } = await api.transcribeAudioFile(blob, filename);
+      setPreviewStt(transcription);
+      const cropText =
+        nextAutoCrop &&
+        transcription.duration_sec > limits.ideal_max_ref_sec &&
+        transcription.recommended_crop?.text
+          ? transcription.recommended_crop.text
+          : transcription.text;
+      if (cropText) {
+        setRefText(cropText);
+      }
+    } catch {
+      // Non-fatal: server will fall back or user can edit manually
     } finally {
-      setConverting(false);
+      setTranscribing(false);
     }
   };
 
-  const handleUseConversionAsNewVoice = () => {
-    if (!conversion || !convertedSourceFile) return;
-    const stem = conversion.download_name.replace(/\.wav$/i, "").replace(/[_-]+/g, " ");
-    setName(stem || "iOS Voice Memo");
-    setInputMode("upload");
-    setUploadFile(convertedSourceFile);
-    setShowCreator(true);
-    setShowConverter(false);
+  const handleSelectFile = (file: File | null) => {
+    setSelectedFile(file);
+    setPreviewStt(null);
+    if (!file) return;
+    if (!name.trim()) {
+      const stem = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
+      if (stem) setName(stem);
+    }
+    void runPreviewTranscription(file, file.name);
   };
 
   const startRecording = async () => {
     try {
-      if (recordedUrl) {
-        URL.revokeObjectURL(recordedUrl);
-        setRecordedUrl(null);
-      }
-      setRecordedBlob(null);
       const rec = new WavRecorder();
       recorderRef.current = rec;
-      await rec.start((level, elapsed) => {
-        setRecLevel(level);
-        setRecElapsed(elapsed);
+      if (recordedUrl) URL.revokeObjectURL(recordedUrl);
+      setRecordedBlob(null);
+      setRecordedUrl(null);
+      setPreviewStt(null);
+      setRecordSec(0);
+      setRecordLevel(0);
+      await rec.start((level, elapsedSec) => {
+        setRecordLevel(level);
+        setRecordSec(elapsedSec);
       });
       setRecording(true);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to access microphone.");
+      onError(err instanceof Error ? err.message : "Could not access microphone.");
     }
   };
 
   const stopRecording = async () => {
-    const rec = recorderRef.current;
-    if (!rec) return;
+    if (!recorderRef.current) return;
     try {
-      const { blob } = await rec.stop();
+      const { blob, durationSec } = await recorderRef.current.stop();
       setRecording(false);
-      setRecLevel(0);
+      setRecordLevel(0);
+      setRecordSec(durationSec);
       setRecordedBlob(blob);
       setRecordedUrl(URL.createObjectURL(blob));
+      if (activePrompt?.text) {
+        setRefText(activePrompt.text);
+      } else {
+        void runPreviewTranscription(blob, "mic_recording.wav");
+      }
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to stop recording.");
+      setRecording(false);
+      onError(err instanceof Error ? err.message : "Failed to finalize recording.");
     }
   };
 
-  const handleCreateVoice = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanName = name.trim();
-    const cleanRef = refText.trim();
-    if (!cleanName || !cleanRef) {
-      onError("Voice name and exact reference transcript are required.");
+  const resetCreateForm = () => {
+    setName("");
+    setRefText("");
+    setTags("");
+    setSetAsDefault(false);
+    setSelectedFile(null);
+    setPreviewStt(null);
+    if (recordedUrl) URL.revokeObjectURL(recordedUrl);
+    setRecordedBlob(null);
+    setRecordedUrl(null);
+    setShowCreate(false);
+  };
+
+  const handleSubmitVoice = async (andTrain: boolean) => {
+    if (!name.trim()) {
+      onError("Enter a name for this voice.");
       return;
     }
-
-    const audioPayload =
-      inputMode === "record"
-        ? recordedBlob
-          ? new File([recordedBlob], `${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}.wav`, {
-              type: "audio/wav",
-            })
-          : null
-        : uploadFile;
-
+    const audioPayload = mode === "record" ? recordedBlob : selectedFile;
     if (!audioPayload) {
-      onError(inputMode === "record" ? "Record a 6-12 second voice sample first." : "Drop or choose an audio file first.");
+      onError(mode === "record" ? "Record a voice sample first." : "Select or drop an audio sample first.");
       return;
     }
 
-    setSubmitting(true);
+    setSubmittingAction(andTrain ? "train" : "save");
     try {
       const form = new FormData();
-      form.append("name", cleanName);
-      form.append("ref_text", cleanRef);
-      form.append("description", description.trim());
+      form.append("name", name.trim());
+      form.append("ref_text", refText.trim());
       form.append("tags", tags.trim());
-      form.append("is_default", String(isDefault));
-      form.append("audio", audioPayload);
-
-      await api.createVoice(form);
-      setName("");
-      setDescription("");
-      setTags("");
-      setUploadFile(null);
-      setRecordedBlob(null);
-      if (recordedUrl) {
-        URL.revokeObjectURL(recordedUrl);
-        setRecordedUrl(null);
+      form.append("is_default", String(setAsDefault));
+      form.append("auto_crop", String(autoCrop));
+      if (mode === "record") {
+        form.append("audio", audioPayload, `${name.trim().replace(/\s+/g, "_")}.wav`);
+      } else {
+        form.append("audio", audioPayload);
       }
-      setShowCreator(false);
+
+      const { voice } = await api.createVoice(form);
       await onRefresh();
+
+      if (andTrain) {
+        const { job } = await api.trainVoiceLora(voice.id, {
+          rank: loraRank,
+          alpha: loraRank * 2,
+          steps: Math.min(loraSteps, limits.max_lora_steps),
+          learning_rate: loraLr,
+          include_primary: true,
+        });
+        onJobCreated(job);
+      }
+
+      resetCreateForm();
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to save voice profile.");
+      onError(err instanceof Error ? err.message : "Failed to create voice.");
     } finally {
-      setSubmitting(false);
+      setSubmittingAction(null);
     }
   };
 
-  const startEditing = (voice: VoiceProfile) => {
-    setEditingVoiceId(voice.id);
-    setEditName(voice.name);
-    setEditRefText(voice.ref_text);
-    setEditTags(voice.tags.join(", "));
-    setEditDescription(voice.description);
-  };
-
-  const saveEdit = async (voiceId: string) => {
+  const handleAutoPrepare = async (voice: VoiceProfile) => {
+    setAutoPreparingId(voice.id);
     try {
-      await api.updateVoice(voiceId, {
-        name: editName.trim(),
-        ref_text: editRefText.trim(),
-        description: editDescription.trim(),
-        tags: editTags
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean),
-      });
-      setEditingVoiceId(null);
+      await api.autoPrepareVoice(voice.id, { apply_dsp: true });
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to update voice.");
+      onError(err instanceof Error ? err.message : "Auto-prepare failed.");
+    } finally {
+      setAutoPreparingId(null);
+    }
+  };
+
+  const handleQuickQueueTrain = async (voice: VoiceProfile) => {
+    if (voice.duration_sec > limits.max_snippet_sec) {
+      setPrepVoiceId(voice.id);
+      return;
+    }
+    setQuickTrainingId(voice.id);
+    try {
+      const { job } = await api.trainVoiceLora(voice.id, {
+        rank: limits.recommended_lora_rank,
+        alpha: limits.recommended_lora_rank * 2,
+        steps: limits.recommended_lora_steps,
+        learning_rate: 0.0001,
+        include_primary: true,
+      });
+      onJobCreated(job);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to queue LoRA training.");
+    } finally {
+      setQuickTrainingId(null);
     }
   };
 
@@ -248,187 +263,236 @@ export function VoiceLibraryView({
       await api.updateVoice(voiceId, { is_default: true });
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to update default voice.");
+      onError(err instanceof Error ? err.message : "Failed to set default voice.");
     }
   };
 
-  const handleDelete = async (voice: VoiceProfile) => {
-    if (!window.confirm(`Delete voice "${voice.name}" from your local library?`)) return;
+  const handleDeleteVoice = async (voice: VoiceProfile) => {
+    if (!window.confirm(`Delete voice "${voice.name}"?`)) return;
     try {
       await api.deleteVoice(voice.id);
-      if (enhancingVoiceId === voice.id) setEnhancingVoiceId(null);
       await onRefresh();
     } catch (err) {
       onError(err instanceof Error ? err.message : "Failed to delete voice.");
     }
   };
 
+  const startEditing = (voice: VoiceProfile) => {
+    setEditingId(voice.id);
+    setEditName(voice.name);
+    setEditRefText(voice.ref_text);
+    setEditTags(voice.tags.join(", "));
+  };
+
+  const saveEditing = async (voiceId: string) => {
+    try {
+      await api.updateVoice(voiceId, {
+        name: editName.trim(),
+        ref_text: editRefText.trim(),
+        tags: editTags
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean),
+      });
+      setEditingId(null);
+      await onRefresh();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to update voice.");
+    }
+  };
+
+  const hasAudioReady = Boolean(mode === "record" ? recordedBlob : selectedFile);
+
   return (
     <div className="stack">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Voice Library</h1>
+          <span className="eyebrow">Collection</span>
+          <h1 className="page-title">Voices</h1>
           <p className="page-subtitle">
-            Manage local reference voice clones for F5-TTS. Click <strong>Enhance</strong> on any voice to crop 6-11s,
-            denoise, bank iOS .m4a snippets, or train a custom LoRA voice adapter.
+            Upload or record a voice sample, verify its auto-detected transcript and hardware defaults, and queue LoRA
+            training in one flow.
           </p>
         </div>
-        <div className="row">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setShowConverter((s) => !s)}
-          >
-            {showConverter ? "Close Converter" : "iOS .m4a -> .wav"}
-          </button>
-          <button type="button" className="btn btn-primary" onClick={() => setShowCreator((s) => !s)}>
-            {showCreator ? "Close Panel" : "+ New Voice Clone"}
-          </button>
-        </div>
+
+        <button
+          type="button"
+          className={showCreate ? "btn" : "btn btn-primary"}
+          onClick={() => setShowCreate((s) => !s)}
+        >
+          {showCreate ? "Close New Voice" : "New Voice"}
+        </button>
       </div>
 
-      {showConverter && (
-        <section className="card stack" aria-label="iOS Voice Memo to WAV Converter">
+      {showCreate && (
+        <section className="card stack" aria-label="Create and train a new voice">
           <div className="row-between">
+            <div className="step-flow">
+              <span className={`step-pill${!hasAudioReady ? " active" : ""}`}>
+                <span className="step-num">1</span> Upload or Record
+              </span>
+              <span>-&gt;</span>
+              <span className={`step-pill${hasAudioReady ? " active" : ""}`}>
+                <span className="step-num">2</span> Config & Defaults
+              </span>
+              <span>-&gt;</span>
+              <span className="step-pill">
+                <span className="step-num">3</span> Queue Train
+              </span>
+            </div>
+
+            <div className="segmented" role="tablist" aria-label="Capture method">
+              <button
+                type="button"
+                className={mode === "upload" ? "active" : ""}
+                onClick={() => setMode("upload")}
+              >
+                Upload File
+              </button>
+              <button
+                type="button"
+                className={mode === "record" ? "active" : ""}
+                onClick={() => setMode("record")}
+              >
+                Record Mic
+              </button>
+            </div>
+          </div>
+
+          {/* Step 1: Capture */}
+          {mode === "upload" ? (
             <div>
-              <h2 style={{ margin: 0, fontSize: "17px" }}>iOS .m4a -&gt; Studio .wav Converter</h2>
-              <p style={{ margin: "4px 0 0", fontSize: "13px", color: "var(--text-secondary)" }}>
-                Drop an iPhone Voice Memo (.m4a, .caf, .aac) or any audio clip to convert locally into 24 kHz 16-bit
-                mono WAV ready for F5-TTS.
-              </p>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".wav,.m4a,.mp3,.aac,.flac,.caf,.aiff,audio/*"
+                style={{ display: "none" }}
+                onChange={(e) => handleSelectFile(e.target.files?.[0] ?? null)}
+              />
+              <div
+                className={`dropzone${dragOver ? " drag-over" : ""}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => fileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  const file = e.dataTransfer.files?.[0] ?? null;
+                  if (file) handleSelectFile(file);
+                }}
+              >
+                <span className="dropzone-title">
+                  {selectedFile ? selectedFile.name : "Drop Voice Memo (.m4a, .wav, .mp3) or click to browse"}
+                </span>
+                <span className="dropzone-hint">
+                  Ideal clip: {limits.ideal_min_ref_sec}-{limits.ideal_max_ref_sec}s · Long recordings are
+                  automatically cropped to the clearest sentence while preserving your original file.
+                </span>
+              </div>
             </div>
-            <button type="button" className="btn btn-sm" onClick={() => setShowConverter(false)}>
-              Hide
-            </button>
-          </div>
+          ) : (
+            <div className="card-subtle stack" style={{ gap: "12px" }}>
+              {prompts.length > 0 && (
+                <div className="field">
+                  <label htmlFor="rec-prompt">Optional Reading Script</label>
+                  <select
+                    id="rec-prompt"
+                    className="select"
+                    value={selectedPromptId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setSelectedPromptId(nextId);
+                      const p = prompts.find((item) => item.id === nextId);
+                      if (p) setRefText(p.text);
+                    }}
+                  >
+                    <option value="">Freestyle (auto-transcribed via Apple Speech)</option>
+                    {prompts.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.title} · {p.mood}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
-          <div
-            className={`dropzone${convDragOver ? " drag-over" : ""}`}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setConvDragOver(true);
-            }}
-            onDragLeave={() => setConvDragOver(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setConvDragOver(false);
-              const f = e.dataTransfer.files?.[0];
-              if (f) void handleConvertFile(f);
-            }}
-            onClick={() => convInputRef.current?.click()}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                convInputRef.current?.click();
-              }
-            }}
-          >
-            <input
-              ref={convInputRef}
-              type="file"
-              accept=".m4a,.caf,.aac,.wav,.mp3,.flac,.ogg,.aif,.aiff,.webm,audio/*"
-              style={{ display: "none" }}
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void handleConvertFile(f);
-              }}
-            />
-            <div className="dropzone-title">
-              {converting
-                ? "Converting locally via macOS afconvert..."
-                : "Drag & drop an iPhone Voice Memo (.m4a) here, or click to choose"}
-            </div>
-            <div className="dropzone-hint">
-              Outputs clean 24 kHz 16-bit mono PCM WAV. 100% local - files never leave your Mac.
-            </div>
-          </div>
+              {activePrompt && (
+                <blockquote className="voice-quote" style={{ fontSize: "14px" }}>
+                  "{activePrompt.text}"
+                </blockquote>
+              )}
 
-          {conversion && (
-            <div className="card-subtle stack">
               <div className="row-between">
                 <div className="row">
-                  <strong style={{ fontSize: "14px" }}>{conversion.download_name}</strong>
-                  <span className="tag tag-success">24.0 kHz Mono WAV</span>
-                  <span className="mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                    {formatSec(conversion.duration_sec)} · {Math.round(conversion.size_bytes / 1024)} KB
+                  {!recording ? (
+                    <button type="button" className="btn btn-primary" onClick={() => void startRecording()}>
+                      {recordedBlob ? "Record Again" : "Start Recording"}
+                    </button>
+                  ) : (
+                    <button type="button" className="btn btn-danger" onClick={() => void stopRecording()}>
+                      Stop ({formatSec(recordSec)})
+                    </button>
+                  )}
+                  <span className="mono" style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                    Target {limits.ideal_min_ref_sec}-{limits.ideal_max_ref_sec}s (max {limits.max_safe_ref_sec}s)
                   </span>
-                </div>
-                <div className="row">
-                  <a
-                    className="btn btn-sm btn-primary"
-                    href={api.convertedDownloadUrl(conversion.id)}
-                    download={conversion.download_name}
-                  >
-                    Download .wav
-                  </a>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-accent-soft"
-                    onClick={handleUseConversionAsNewVoice}
-                  >
-                    Use as New Voice Clone
-                  </button>
                 </div>
               </div>
 
-              <WaveformEditor
-                audioUrl={api.convertedAudioUrl(conversion.id)}
-                peaks={conversion.waveform.peaks}
-                durationSec={conversion.duration_sec}
-                height={58}
-              />
+              {recording && (
+                <div className="meter-track" aria-label="Microphone input level">
+                  <div className="meter-fill" style={{ width: `${Math.round(recordLevel * 100)}%` }} />
+                </div>
+              )}
+
+              {recordedUrl && !recording && (
+                <audio controls src={recordedUrl} style={{ width: "100%", height: "34px" }} />
+              )}
             </div>
           )}
-        </section>
-      )}
 
-      {showCreator && (
-        <form className="card stack" onSubmit={(e) => void handleCreateVoice(e)}>
-          <div className="row-between">
-            <h2 style={{ margin: 0, fontSize: "17px" }}>Add Voice Clone to Library</h2>
-            <div className="segmented" role="tablist" aria-label="Voice capture mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inputMode === "record"}
-                className={inputMode === "record" ? "active" : ""}
-                onClick={() => setInputMode("record")}
-              >
-                Record with Mic
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inputMode === "upload"}
-                className={inputMode === "upload" ? "active" : ""}
-                onClick={() => setInputMode("upload")}
-              >
-                Upload / Drop .m4a
-              </button>
+          {previewStt && (
+            <div className="row" style={{ gap: "8px" }}>
+              <span className="tag tag-success mono">Detected {formatSec(previewStt.duration_sec)}</span>
+              {autoCrop && previewStt.duration_sec > limits.ideal_max_ref_sec && previewStt.recommended_crop && (
+                <span className="tag tag-primary mono">
+                  Smart crop: {formatSec(previewStt.recommended_crop.start_sec)} -{" "}
+                  {formatSec(previewStt.recommended_crop.end_sec)}
+                </span>
+              )}
             </div>
-          </div>
+          )}
 
+          {/* Step 2: Name, Auto-Transcript, & Collapsible Defaults */}
           <div className="grid-2">
             <div className="field">
-              <label htmlFor="voice-name">Voice Name</label>
+              <label htmlFor="nv-name">Voice Name</label>
               <input
-                id="voice-name"
+                id="nv-name"
                 className="input"
-                placeholder="e.g. Studio Narrator, Warm Conversational"
+                placeholder="e.g. 80s Synth Narrator"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                required
               />
             </div>
 
             <div className="field">
-              <label htmlFor="voice-tags">Tags (comma-separated)</label>
+              <label htmlFor="nv-tags">Style Tags (optional)</label>
               <input
-                id="voice-tags"
+                id="nv-tags"
                 className="input"
-                placeholder="Monologue, Calm, Narration"
+                placeholder="e.g. 80s, warm, broadcast"
                 value={tags}
                 onChange={(e) => setTags(e.target.value)}
               />
@@ -436,315 +500,316 @@ export function VoiceLibraryView({
           </div>
 
           <div className="field">
-            <label htmlFor="voice-desc">Notes / Delivery Style (optional)</label>
-            <input
-              id="voice-desc"
-              className="input"
-              placeholder="Close-mic quiet room, calm measured cadence"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-          </div>
-
-          {inputMode === "record" ? (
-            <div className="card-subtle stack">
-              <div className="row-between">
-                <strong style={{ fontSize: "13px" }}>Guided Calibration Script (8-12s target)</strong>
-                <div className="row">
-                  {prompts.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => setRefText(p.text)}
-                    >
-                      {p.title}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <p style={{ margin: 0, fontSize: "14px", lineHeight: 1.5, color: "var(--text-primary)" }}>
-                “{refText || "Type your reference transcript below, then read it clearly into your microphone."}”
-              </p>
-
-              <div className="row-between">
-                <div className="row">
-                  {!recording ? (
-                    <button type="button" className="btn btn-primary" onClick={() => void startRecording()}>
-                      Start Recording
-                    </button>
-                  ) : (
-                    <button type="button" className="btn btn-danger" onClick={() => void stopRecording()}>
-                      Stop Recording ({formatSec(recElapsed)})
-                    </button>
-                  )}
-                  <span className="mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                    {recording ? "Capturing 16-bit mono WAV..." : recordedBlob ? "Clip captured" : "Ready"}
-                  </span>
-                </div>
-              </div>
-
-              <div className="meter-track" aria-label="Microphone input level">
-                <div className="meter-fill" style={{ width: `${Math.round(recLevel * 100)}%` }} />
-              </div>
-
-              {recordedUrl && (
-                <div className="row">
-                  <audio controls src={recordedUrl} style={{ width: "100%", height: "36px" }} />
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="field">
-              <label htmlFor="voice-file">
-                Audio File (Drag &amp; drop iOS .m4a, .caf, .aac, .wav, .mp3, .flac - auto-normalized to 24 kHz WAV)
+            <div className="row-between">
+              <label htmlFor="nv-ref-text">
+                Spoken Transcript{" "}
+                {transcribing
+                  ? "(Detecting with Apple Speech...)"
+                  : speechAvailable
+                    ? "(Auto-filled by Apple Speech)"
+                    : ""}
               </label>
-              <div
-                className={`dropzone${uploadDragOver ? " drag-over" : ""}`}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setUploadDragOver(true);
-                }}
-                onDragLeave={() => setUploadDragOver(false)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setUploadDragOver(false);
-                  const f = e.dataTransfer.files?.[0];
-                  if (f) {
-                    setUploadFile(f);
-                    if (!name.trim()) {
-                      setName(f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "));
-                    }
-                  }
-                }}
-                onClick={() => uploadInputRef.current?.click()}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    uploadInputRef.current?.click();
-                  }
-                }}
-              >
-                <input
-                  id="voice-file"
-                  ref={uploadInputRef}
-                  type="file"
-                  accept=".m4a,.caf,.aac,.wav,.mp3,.flac,.ogg,.aif,.aiff,.webm,audio/*"
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0] ?? null;
-                    setUploadFile(f);
-                    if (f && !name.trim()) {
-                      setName(f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "));
+              {speechAvailable && hasAudioReady && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  disabled={transcribing}
+                  onClick={() => {
+                    const payload = mode === "record" ? recordedBlob : selectedFile;
+                    if (payload) {
+                      void runPreviewTranscription(
+                        payload,
+                        selectedFile?.name ?? "recording.wav",
+                      );
                     }
                   }}
-                />
-                <div className="dropzone-title">
-                  {uploadFile
-                    ? `Selected: ${uploadFile.name}`
-                    : "Drop an iOS Voice Memo (.m4a) or audio file here, or click to browse"}
-                </div>
-                <div className="dropzone-hint">
-                  Automatically converts to 24 kHz 16-bit mono WAV on import
-                </div>
-              </div>
+                >
+                  Re-detect Transcript
+                </button>
+              )}
             </div>
-          )}
-
-          <div className="field">
-            <label htmlFor="voice-ref-text">Exact Reference Transcript (must match spoken words)</label>
             <textarea
-              id="voice-ref-text"
+              id="nv-ref-text"
               className="textarea"
+              placeholder={
+                speechAvailable
+                  ? "Drop or record audio above to auto-fill, or leave blank to auto-transcribe on save..."
+                  : "Type the exact words spoken in the reference clip..."
+              }
               value={refText}
               onChange={(e) => setRefText(e.target.value)}
-              required
             />
           </div>
 
-          <div className="row-between">
-            <label className="row" style={{ fontSize: "13px", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={isDefault}
-                onChange={(e) => setIsDefault(e.target.checked)}
-              />
-              Set as default studio voice
-            </label>
+          <details className="disclosure">
+            <summary>
+              <span>
+                Configuration · Hardware Defaults (Rank {loraRank} · {loraSteps} steps ·{" "}
+                {autoCrop ? "Smart crop on" : "Full clip"})
+              </span>
+              <span className="mono" style={{ fontSize: "11.5px" }}>Adjust</span>
+            </summary>
+            <div className="disclosure-body">
+              <div className="row" style={{ gap: "20px" }}>
+                <label className="row" style={{ fontSize: "13px", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={autoCrop}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAutoCrop(next);
+                      if (previewStt) {
+                        const txt =
+                          next &&
+                          previewStt.duration_sec > limits.ideal_max_ref_sec &&
+                          previewStt.recommended_crop?.text
+                            ? previewStt.recommended_crop.text
+                            : previewStt.text;
+                        if (txt) setRefText(txt);
+                      }
+                    }}
+                  />
+                  Auto-crop recordings longer than {limits.ideal_max_ref_sec}s to best sentence (keeps backup)
+                </label>
 
-            <div className="row">
-              <button type="button" className="btn" onClick={() => setShowCreator(false)}>
-                Cancel
-              </button>
-              <button type="submit" className="btn btn-primary" disabled={submitting}>
-                {submitting ? "Saving..." : "Save Voice Clone"}
-              </button>
-            </div>
-          </div>
-        </form>
-      )}
-
-      <div className="grid-2">
-        {voices.map((voice) => {
-          const wf = waveforms[voice.id]?.data;
-          const isEditing = editingVoiceId === voice.id;
-          return (
-            <article key={voice.id} className="card stack">
-              <div className="row-between">
-                <div className="row">
-                  <h2 style={{ margin: 0, fontSize: "17px" }}>{voice.name}</h2>
-                  {voice.is_default && <span className="tag tag-primary">Default</span>}
-                  {voice.enhanced && <span className="tag tag-success">Cleaned</span>}
-                  {voice.lora_adapter && (
-                    <span className={`tag ${voice.lora_adapter.enabled ? "tag-primary" : "tag-warning"}`}>
-                      {voice.lora_adapter.enabled
-                        ? `LoRA ${voice.lora_adapter.scale.toFixed(2)}x`
-                        : "LoRA Off"}
-                    </span>
-                  )}
-                </div>
-                <span className="mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                  {formatSec(voice.duration_sec)} · {(voice.sample_rate / 1000).toFixed(1)} kHz
-                  {voice.snippets.length > 0 ? ` · +${voice.snippets.length} clip${voice.snippets.length === 1 ? "" : "s"}` : ""}
-                </span>
+                <label className="row" style={{ fontSize: "13px", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={setAsDefault}
+                    onChange={(e) => setSetAsDefault(e.target.checked)}
+                  />
+                  Set as default studio voice
+                </label>
               </div>
 
-              {voice.description && !isEditing && (
-                <p style={{ margin: 0, fontSize: "13px", color: "var(--text-secondary)" }}>
-                  {voice.description}
-                </p>
-              )}
+              <div className="grid-2">
+                <div className="field">
+                  <label>LoRA Adapter Rank</label>
+                  <div className="segmented">
+                    {[4, 8, 16].map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        className={loraRank === r ? "active" : ""}
+                        onClick={() => setLoraRank(r)}
+                      >
+                        Rank {r}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
-              {voice.tags.length > 0 && !isEditing && (
+                <div className="field">
+                  <label htmlFor="nv-steps">
+                    Training Steps ({hardware ? `${hardware.chip} max ${limits.max_lora_steps}` : `max ${limits.max_lora_steps}`})
+                  </label>
+                  <input
+                    id="nv-steps"
+                    type="number"
+                    min={10}
+                    max={limits.max_lora_steps}
+                    step={10}
+                    className="input mono"
+                    value={loraSteps}
+                    onChange={(e) =>
+                      setLoraSteps(Math.min(limits.max_lora_steps, Math.max(10, Number(e.target.value))))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          </details>
+
+          {/* Step 3: Save & Queue Training */}
+          <div className="row-between">
+            <button
+              type="button"
+              className="btn"
+              disabled={submittingAction !== null || transcribing}
+              onClick={() => void handleSubmitVoice(false)}
+            >
+              {submittingAction === "save" ? "Saving..." : "Save Without Training"}
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={submittingAction !== null || transcribing || isBusy}
+              onClick={() => void handleSubmitVoice(true)}
+            >
+              {submittingAction === "train" ? "Saving & Queueing..." : "Save & Queue Training"}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Voice Gallery */}
+      <div className="stack" style={{ gap: "16px" }}>
+        {voices.map((voice) => {
+          const overHardwareCap = voice.duration_sec > limits.max_safe_ref_sec;
+          const isEditing = editingId === voice.id;
+          const voiceJob = activeJobs.find((j) => j.kind === "lora_train" && j.meta?.voice_id === voice.id);
+
+          return (
+            <article key={voice.id} className="voice-card">
+              <div className="row-between">
                 <div className="row">
-                  {voice.tags.map((tag) => (
-                    <span key={tag} className="tag">
-                      {tag}
+                  <h2 className="voice-title">{voice.name}</h2>
+                  {voice.is_default && <span className="tag tag-primary">Default</span>}
+                  <span className={`tag mono ${overHardwareCap ? "tag-danger" : ""}`}>
+                    {formatSec(voice.duration_sec)}
+                  </span>
+                  {voice.lora_adapter && (
+                    <span className={`tag ${voice.lora_adapter.enabled ? "tag-success" : ""}`}>
+                      LoRA r={voice.lora_adapter.rank}
+                      {voice.lora_adapter.enabled ? "" : " (Off)"}
+                    </span>
+                  )}
+                  {voice.tags.map((t) => (
+                    <span key={t} className="tag">
+                      {t}
                     </span>
                   ))}
                 </div>
+
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={overHardwareCap}
+                    onClick={() => onUseVoiceInQuick(voice.id)}
+                  >
+                    Generate
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={Boolean(voiceJob) || quickTrainingId === voice.id || isBusy}
+                    onClick={() => void handleQuickQueueTrain(voice)}
+                  >
+                    {voiceJob
+                      ? "Training..."
+                      : quickTrainingId === voice.id
+                        ? "Queueing..."
+                        : voice.lora_adapter
+                          ? "Retrain"
+                          : "Train"}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-accent-soft"
+                    onClick={() => onOpenWordEnhance(voice.id)}
+                    title="Fine-tune individual words or phrases on generated takes"
+                  >
+                    Enhance Words
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setPrepVoiceId(voice.id)}
+                  >
+                    Trim & Config
+                  </button>
+                </div>
+              </div>
+
+              {overHardwareCap && (
+                <div className="banner banner-warning">
+                  <span>
+                    Reference clip is <strong className="mono">{formatSec(voice.duration_sec)}</strong>, exceeding your{" "}
+                    {hardware ? `${hardware.chip} (${hardware.memory_gb} GB)` : "system"} safe limit of{" "}
+                    <strong className="mono">{limits.max_safe_ref_sec}s</strong>. Auto-Prepare crops the cleanest 10s
+                    sentence and transcribes it while preserving the full original recording.
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={autoPreparingId === voice.id}
+                    onClick={() => void handleAutoPrepare(voice)}
+                  >
+                    {autoPreparingId === voice.id ? "Preparing..." : "Auto-Prepare Now"}
+                  </button>
+                </div>
               )}
 
-              <WaveformEditor
-                audioUrl={api.voiceAudioUrl(voice.id, voice.updated_at)}
-                peaks={wf?.peaks ?? []}
-                durationSec={voice.duration_sec}
-                height={62}
-              />
-
               {isEditing ? (
-                <div className="stack card-subtle">
-                  <div className="field">
-                    <label htmlFor={`edit-name-${voice.id}`}>Name</label>
-                    <input
-                      id={`edit-name-${voice.id}`}
-                      name="voiceName"
-                      className="input"
-                      value={editName}
-                      onChange={(e) => setEditName(e.target.value)}
-                    />
+                <div className="card-subtle stack" style={{ gap: "10px" }}>
+                  <div className="grid-2">
+                    <div className="field">
+                      <label>Name</label>
+                      <input className="input" value={editName} onChange={(e) => setEditName(e.target.value)} />
+                    </div>
+                    <div className="field">
+                      <label>Tags (comma separated)</label>
+                      <input className="input" value={editTags} onChange={(e) => setEditTags(e.target.value)} />
+                    </div>
                   </div>
                   <div className="field">
-                    <label htmlFor={`edit-desc-${voice.id}`}>Description</label>
-                    <input
-                      id={`edit-desc-${voice.id}`}
-                      name="voiceDescription"
-                      className="input"
-                      value={editDescription}
-                      onChange={(e) => setEditDescription(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor={`edit-tags-${voice.id}`}>Tags</label>
-                    <input
-                      id={`edit-tags-${voice.id}`}
-                      name="voiceTags"
-                      className="input"
-                      value={editTags}
-                      onChange={(e) => setEditTags(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor={`edit-ref-${voice.id}`}>Reference Transcript</label>
+                    <label>Spoken Transcript</label>
                     <textarea
-                      id={`edit-ref-${voice.id}`}
-                      name="voiceRefText"
                       className="textarea"
                       value={editRefText}
                       onChange={(e) => setEditRefText(e.target.value)}
                     />
                   </div>
                   <div className="row">
-                    <button type="button" className="btn btn-sm btn-primary" onClick={() => void saveEdit(voice.id)}>
-                      Save Changes
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => void saveEditing(voice.id)}>
+                      Save
                     </button>
-                    <button type="button" className="btn btn-sm" onClick={() => setEditingVoiceId(null)}>
+                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => setEditingId(null)}>
                       Cancel
                     </button>
                   </div>
                 </div>
               ) : (
-                <div className="card-subtle" style={{ fontSize: "13px", lineHeight: 1.45 }}>
-                  <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", marginBottom: "4px" }}>
-                    REFERENCE TRANSCRIPT
-                  </div>
-                  {voice.ref_text}
-                </div>
+                <blockquote className="voice-quote">"{voice.ref_text}"</blockquote>
               )}
 
               <div className="row-between">
+                <audio
+                  controls
+                  src={api.voiceAudioUrl(voice.id, voice.updated_at)}
+                  style={{ height: "34px", flex: 1, maxWidth: "460px" }}
+                />
+
                 <div className="row">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={() => setEnhancingVoiceId(voice.id)}
-                  >
-                    Enhance
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-accent-soft"
-                    onClick={() => onUseVoiceInQuick(voice.id)}
-                  >
-                    Generate Speech
-                  </button>
                   {!voice.is_default && (
                     <button
                       type="button"
-                      className="btn btn-sm"
+                      className="btn btn-sm btn-ghost"
                       onClick={() => void handleSetDefault(voice.id)}
                     >
                       Set Default
                     </button>
                   )}
-                  <button type="button" className="btn btn-sm" onClick={() => startEditing(voice)}>
-                    Edit
+                  <button type="button" className="btn btn-sm btn-ghost" onClick={() => startEditing(voice)}>
+                    Edit Text
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => void handleDeleteVoice(voice)}
+                  >
+                    Delete
                   </button>
                 </div>
-
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger"
-                  onClick={() => void handleDelete(voice)}
-                >
-                  Delete
-                </button>
               </div>
             </article>
           );
         })}
       </div>
 
-      {enhancingVoice && (
+      {prepVoice && (
         <VoiceEnhancerDrawer
-          voice={enhancingVoice}
-          prompts={prompts}
+          voice={prepVoice}
+          limits={limits}
+          speechAvailable={speechAvailable}
           activeJobs={activeJobs}
           isBusy={isBusy}
-          onClose={() => setEnhancingVoiceId(null)}
+          onClose={() => setPrepVoiceId(null)}
           onRefresh={onRefresh}
           onJobCreated={onJobCreated}
           onError={onError}
