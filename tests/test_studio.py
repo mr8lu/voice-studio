@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import io
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import soundfile as sf
+from fastapi.testclient import TestClient
+
+from voice_monologue.audio_utils import (
+    compute_waveform_peaks,
+    convert_to_wav,
+    inspect_audio,
+    stitch_wav_files,
+)
+from voice_monologue.engine import EditRegion, VoiceEngine, validate_edit_regions
+from voice_monologue.server import create_app
+from voice_monologue.store import StudioStore
+
+
+def _make_wav_bytes(duration_sec: float = 1.0, sr: int = 24000, freq: float = 220.0) -> bytes:
+    t = np.linspace(0.0, duration_sec, int(duration_sec * sr), endpoint=False, dtype=np.float32)
+    wave = (0.25 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, wave, sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+def _write_wav(path: Path, duration_sec: float = 1.0, sr: int = 24000, freq: float = 220.0) -> None:
+    path.write_bytes(_make_wav_bytes(duration_sec=duration_sec, sr=sr, freq=freq))
+
+
+class FakeVoiceEngine(VoiceEngine):
+    """Deterministic lightweight stand-in for F5-TTS used by tests."""
+
+    def __init__(self) -> None:
+        super().__init__(idle_timeout_seconds=300.0)
+        self._fake_loaded = False
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "model": self.model_name,
+            "loaded": self._fake_loaded,
+            "busy": self._busy,
+            "device": "cpu-mock",
+            "idle_seconds": 0.0 if self._fake_loaded else None,
+            "idle_timeout_seconds": self.idle_timeout_seconds,
+        }
+
+    def unload(self) -> bool:
+        self._fake_loaded = False
+        return True
+
+    def synthesize(
+        self,
+        ref_file: str | Path,
+        ref_text: str,
+        gen_text: str,
+        *,
+        seed: int | None = None,
+        speed: float = 1.0,
+        cfg_strength: float = 2.0,
+        nfe_step: int = 24,
+        target_rms: float = 0.1,
+        cross_fade_duration: float = 0.15,
+        sway_sampling_coef: float = -1.0,
+        fix_duration: float | None = None,
+        remove_silence: bool = False,
+        file_wave: str | Path | None = None,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> tuple[np.ndarray, int, int]:
+        self._fake_loaded = True
+        if progress_cb:
+            progress_cb("Synthesizing (mock)...")
+        actual_seed = 42 if seed is None else int(seed)
+        sr = 24000
+        dur = 1.2
+        t = np.linspace(0.0, dur, int(dur * sr), endpoint=False, dtype=np.float32)
+        wav = (0.2 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+        if file_wave is not None:
+            sf.write(str(file_wave), wav, sr, subtype="PCM_16")
+        return wav, sr, actual_seed
+
+    def edit_speech(
+        self,
+        audio_path: str | Path,
+        target_text: str,
+        edit_regions: list[EditRegion],
+        *,
+        seed: int | None = None,
+        cfg_strength: float = 2.0,
+        nfe_step: int = 32,
+        sway_sampling_coef: float = -1.0,
+        target_rms: float = 0.1,
+        file_wave: str | Path | None = None,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> tuple[np.ndarray, int, int]:
+        self._fake_loaded = True
+        info = sf.info(str(audio_path))
+        validate_edit_regions(edit_regions, info.frames / info.samplerate)
+        if progress_cb:
+            progress_cb("Fine-tuning (mock)...")
+        actual_seed = 99 if seed is None else int(seed)
+        sr = 24000
+        dur = 1.25
+        t = np.linspace(0.0, dur, int(dur * sr), endpoint=False, dtype=np.float32)
+        wav = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        if file_wave is not None:
+            sf.write(str(file_wave), wav, sr, subtype="PCM_16")
+        return wav, sr, actual_seed
+
+
+def _wait_job(client: TestClient, job_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/jobs/{job_id}")
+        assert resp.status_code == 200
+        job = resp.json()["job"]
+        if job["status"] in {"completed", "failed"}:
+            return job
+        time.sleep(0.03)
+    raise AssertionError(f"Job {job_id} did not finish within {timeout}s")
+
+
+def test_audio_utils_convert_waveform_and_stitch(tmp_path: Path) -> None:
+    wav1 = tmp_path / "a.wav"
+    wav2 = tmp_path / "b.wav"
+    converted = tmp_path / "converted.wav"
+    stitched = tmp_path / "stitched.wav"
+
+    _write_wav(wav1, duration_sec=0.5, sr=24000)
+    _write_wav(wav2, duration_sec=0.5, sr=16000)
+
+    dur, sr, ch = convert_to_wav(wav1, converted)
+    assert dur == pytest.approx(0.5, abs=0.01)
+    assert sr == 24000
+    assert ch == 1
+
+    wf = compute_waveform_peaks(converted, num_bins=64)
+    assert len(wf["peaks"]) == 64
+    assert max(wf["peaks"]) == pytest.approx(1.0, abs=0.01)
+
+    stitched_dur, stitched_sr = stitch_wav_files([wav1, wav2], stitched, pause_seconds=0.5)
+    assert stitched_sr == 24000
+    assert stitched_dur == pytest.approx(1.5, abs=0.02)
+    check_dur, _, _ = inspect_audio(stitched)
+    assert check_dur == pytest.approx(1.5, abs=0.02)
+
+
+def test_validate_edit_regions() -> None:
+    ordered = validate_edit_regions(
+        [EditRegion(2.0, 2.6), EditRegion(0.4, 0.9, 0.6)],
+        audio_duration_sec=3.5,
+    )
+    assert ordered[0].start_sec == 0.4
+    assert ordered[1].start_sec == 2.0
+
+    with pytest.raises(ValueError, match="overlap"):
+        validate_edit_regions([EditRegion(0.4, 1.2), EditRegion(1.0, 1.6)], 3.0)
+
+    with pytest.raises(ValueError, match="exceeds audio duration"):
+        validate_edit_regions([EditRegion(2.5, 4.0)], 3.0)
+
+    with pytest.raises(ValueError, match="greater than start"):
+        validate_edit_regions([EditRegion(1.0, 1.0)], 3.0)
+
+
+def test_bootstrap_imports_monologue_1_voice_and_existing_parts(tmp_path: Path) -> None:
+    _write_wav(tmp_path / "my_voice.wav", duration_sec=2.0)
+    for i in range(1, 7):
+        _write_wav(tmp_path / f"monologue_part_{i:02d}.wav", duration_sec=1.0)
+
+    store = StudioStore(data_dir=tmp_path / "studio_data", workspace_root=tmp_path, bootstrap=True)
+    voices = store.list_voices()
+    assert len(voices) == 1
+    assert voices[0]["name"] == "Monologue #1"
+    assert voices[0]["is_default"] is True
+
+    projects = store.list_projects()
+    assert len(projects) == 1
+    assert projects[0]["name"] == "Monologue #1"
+    assert len(projects[0]["chunks"]) == 7
+    assert sum(1 for c in projects[0]["chunks"] if c["active_take_id"] is not None) == 6
+    assert projects[0]["chunks"][6]["active_take_id"] is None
+
+
+def test_full_api_voice_library_word_fine_tuning_and_stitch(tmp_path: Path) -> None:
+    store = StudioStore(data_dir=tmp_path / "studio_data", workspace_root=tmp_path, bootstrap=False)
+    engine = FakeVoiceEngine()
+    app = create_app(store=store, engine=engine)
+
+    with TestClient(app) as client:
+        # 1. Lightweight startup: engine is NOT loaded yet.
+        health = client.get("/api/health").json()
+        assert health["status"] == "ok"
+        assert health["engine"]["loaded"] is False
+
+        # 2. Upload a voice clone to the library.
+        resp = client.post(
+            "/api/voices",
+            data={
+                "name": "Monologue #1",
+                "ref_text": "You notice the quiet details first.",
+                "description": "Calm narration voice",
+                "tags": "Monologue, Calm",
+                "is_default": "true",
+            },
+            files={"audio": ("sample.wav", _make_wav_bytes(1.5), "audio/wav")},
+        )
+        assert resp.status_code == 201
+        voice = resp.json()["voice"]
+        assert voice["name"] == "Monologue #1"
+        assert voice["tags"] == ["Monologue", "Calm"]
+        assert voice["is_default"] is True
+
+        # Fetch voice audio & waveform.
+        assert client.get(f"/api/voices/{voice['id']}/audio").status_code == 200
+        wf = client.get(f"/api/voices/{voice['id']}/waveform?bins=64").json()
+        assert len(wf["peaks"]) == 64
+
+        # Reject path traversal in IDs.
+        assert client.get("/api/voices/..%2F..%2Fetc/audio").status_code in {400, 404}
+
+        # 3. Create a script project with 2 lines.
+        proj_resp = client.post(
+            "/api/projects",
+            json={
+                "name": "Test Script",
+                "voice_id": voice["id"],
+                "pause_seconds": 0.3,
+                "chunks": [
+                    {"text": "Nobody wants a coat. They want a feeling."},
+                    {"text": "You call it heritage. You call it quiet."},
+                ],
+            },
+        )
+        assert proj_resp.status_code == 201
+        project = proj_resp.json()["project"]
+        chunk1 = project["chunks"][0]
+
+        # 4. Generate audio for chunk 1.
+        gen_resp = client.post(
+            "/api/generate",
+            json={
+                "voice_id": voice["id"],
+                "text": chunk1["text"],
+                "seed": 42,
+                "speed": 1.0,
+                "nfe_step": 16,
+                "project_id": project["id"],
+                "chunk_id": chunk1["id"],
+            },
+        )
+        assert gen_resp.status_code == 202
+        gen_job = _wait_job(client, gen_resp.json()["job"]["id"])
+        assert gen_job["status"] == "completed"
+        take1 = gen_job["result"]["take"]
+        assert take1["project_id"] == project["id"]
+        assert take1["chunk_id"] == chunk1["id"]
+
+        # 5. Word-level fine-tune on take 1.
+        bad_edit = client.post(
+            f"/api/takes/{take1['id']}/edit",
+            json={
+                "target_text": "Nobody wants a coat. They want a presence.",
+                "regions": [{"start_sec": 0.8, "end_sec": 9.9}],
+            },
+        )
+        assert bad_edit.status_code == 400
+
+        edit_resp = client.post(
+            f"/api/takes/{take1['id']}/edit",
+            json={
+                "target_text": "Nobody wants a coat. They want a presence.",
+                "regions": [{"start_sec": 0.7, "end_sec": 1.15}],
+                "seed": 77,
+                "nfe_step": 24,
+                "promote_to_chunk": True,
+            },
+        )
+        assert edit_resp.status_code == 202
+        edit_job = _wait_job(client, edit_resp.json()["job"]["id"])
+        assert edit_job["status"] == "completed"
+        tuned_take = edit_job["result"]["take"]
+        assert tuned_take["source_take_id"] == take1["id"]
+        assert tuned_take["text"] == "Nobody wants a coat. They want a presence."
+        assert len(tuned_take["edit_regions"]) == 1
+
+        # Verify chunk 1 automatically promoted the fine-tuned take and preserved history.
+        updated_proj = client.get("/api/projects").json()["projects"][0]
+        assert updated_proj["chunks"][0]["active_take_id"] == tuned_take["id"]
+        assert updated_proj["chunks"][0]["take_ids"] == [take1["id"], tuned_take["id"]]
+
+        # 6. Stitch project and download master WAV.
+        stitch_resp = client.post(f"/api/projects/{project['id']}/stitch", json={"pause_seconds": 0.4})
+        assert stitch_resp.status_code == 200
+        stitch_data = stitch_resp.json()
+        assert stitch_data["included_count"] == 1
+        assert stitch_data["missing_chunks"] == [2]
+        assert client.get(f"/api/projects/{project['id']}/stitched").status_code == 200
+
+        # 7. Unload engine to free RAM/GPU.
+        unload_resp = client.post("/api/engine/unload")
+        assert unload_resp.status_code == 200
+        assert unload_resp.json()["engine"]["loaded"] is False

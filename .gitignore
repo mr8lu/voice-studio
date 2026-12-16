@@ -1,0 +1,44 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+.venv
+
+# OS files
+.DS_Store
+
+# Audio & media files (never commit voice recordings or generated clips)
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.ogg
+*.opus
+*.webm
+*.aif
+*.aiff
+*.mp4
+*.mov
+
+# Local studio runtime data (profiles, takes, stitched exports)
+studio_data/
+output/
+
+# Frontend dependencies & build outputs
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*

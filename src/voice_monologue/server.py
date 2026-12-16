@@ -1,0 +1,724 @@
+from __future__ import annotations
+
+import logging
+import queue
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .audio_utils import (
+    SUPPORTED_UPLOAD_EXTENSIONS,
+    compute_waveform_peaks,
+    inspect_audio,
+    stitch_wav_files,
+)
+from .engine import PROJECT_ROOT, EditRegion, VoiceEngine
+from .store import RECORDING_PROMPTS, StudioStore
+
+logger = logging.getLogger(__name__)
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class VoiceUpdateRequest(BaseModel):
+    name: str | None = None
+    ref_text: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    is_default: bool | None = None
+
+
+class GenerateRequest(BaseModel):
+    voice_id: str
+    text: str = Field(min_length=1, max_length=2000)
+    seed: int | None = None
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    cfg_strength: float = Field(default=2.0, ge=0.5, le=5.0)
+    nfe_step: int = Field(default=24, ge=8, le=64)
+    label: str = ""
+    project_id: str | None = None
+    chunk_id: str | None = None
+
+
+class EditRegionPayload(BaseModel):
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    fix_duration_sec: float | None = Field(default=None, gt=0.05, le=30.0)
+
+
+class FineTuneTakeRequest(BaseModel):
+    target_text: str = Field(min_length=1, max_length=2000)
+    regions: list[EditRegionPayload] = Field(min_length=1, max_length=8)
+    seed: int | None = None
+    cfg_strength: float = Field(default=2.0, ge=0.5, le=5.0)
+    nfe_step: int = Field(default=32, ge=8, le=64)
+    label: str = ""
+    promote_to_chunk: bool = True
+
+
+class ChunkInput(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    seed: int | None = None
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    cfg_strength: float = Field(default=2.0, ge=0.5, le=5.0)
+    nfe_step: int = Field(default=24, ge=8, le=64)
+
+
+class ChunkUpdateRequest(BaseModel):
+    text: str | None = Field(default=None, min_length=1, max_length=2000)
+    seed: int | None = None
+    speed: float | None = Field(default=None, ge=0.5, le=2.0)
+    cfg_strength: float | None = Field(default=None, ge=0.5, le=5.0)
+    nfe_step: int | None = Field(default=None, ge=8, le=64)
+    active_take_id: str | None = None
+
+
+class ProjectCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    voice_id: str
+    pause_seconds: float = Field(default=0.45, ge=0.0, le=5.0)
+    chunks: list[ChunkInput] = Field(default_factory=list)
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    voice_id: str | None = None
+    pause_seconds: float | None = Field(default=None, ge=0.0, le=5.0)
+
+
+class StitchRequest(BaseModel):
+    pause_seconds: float | None = Field(default=None, ge=0.0, le=5.0)
+
+
+class JobManager:
+    """Single-worker serial job queue to prevent concurrent memory spikes."""
+
+    def __init__(self, engine: VoiceEngine) -> None:
+        self.engine = engine
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._lock = threading.RLock()
+        self._queue: queue.Queue[tuple[str, Callable[[Callable[[str], None]], Any]] | None] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._worker = threading.Thread(target=self._run_loop, name="voice-studio-worker", daemon=True)
+        self._worker.start()
+
+    def submit(
+        self,
+        kind: str,
+        meta: dict[str, Any],
+        fn: Callable[[Callable[[str], None]], Any],
+    ) -> dict[str, Any]:
+        job_id = f"job_{uuid.uuid4().hex[:10]}"
+        job = {
+            "id": job_id,
+            "kind": kind,
+            "status": "queued",
+            "message": "Queued...",
+            "meta": meta,
+            "result": None,
+            "error": None,
+            "created_at": _utc_now(),
+            "started_at": None,
+            "finished_at": None,
+            "elapsed_sec": 0.0,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+        self._queue.put((job_id, fn))
+        return dict(job)
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(j) for j in reversed(list(self._jobs.values()))][:40]
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job else None
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._queue.put(None)
+        self._worker.join(timeout=2.0)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                item = self._queue.get(timeout=1.0)
+            except queue.Empty:
+                self.engine.maybe_unload_if_idle()
+                continue
+
+            if item is None:
+                break
+
+            job_id, fn = item
+            started_mono = time.monotonic()
+            with self._lock:
+                job = self._jobs[job_id]
+                job["status"] = "running"
+                job["started_at"] = _utc_now()
+                job["message"] = "Starting..."
+
+            def _progress(msg: str, _job_id: str = job_id, _started: float = started_mono) -> None:
+                with self._lock:
+                    self._jobs[_job_id]["message"] = msg
+                    self._jobs[_job_id]["elapsed_sec"] = round(time.monotonic() - _started, 1)
+
+            try:
+                result = fn(_progress)
+                with self._lock:
+                    job = self._jobs[job_id]
+                    job["status"] = "completed"
+                    job["message"] = "Completed"
+                    job["result"] = result
+                    job["finished_at"] = _utc_now()
+                    job["elapsed_sec"] = round(time.monotonic() - started_mono, 1)
+            except (RuntimeError, ValueError, FileNotFoundError, KeyError, OSError) as exc:
+                logger.exception("Voice Studio job %s failed", job_id)
+                with self._lock:
+                    job = self._jobs[job_id]
+                    job["status"] = "failed"
+                    job["message"] = str(exc)
+                    job["error"] = str(exc)
+                    job["finished_at"] = _utc_now()
+                    job["elapsed_sec"] = round(time.monotonic() - started_mono, 1)
+            finally:
+                self._queue.task_done()
+
+
+def create_app(
+    *,
+    store: StudioStore | None = None,
+    engine: VoiceEngine | None = None,
+    frontend_dist: Path | None = None,
+) -> FastAPI:
+    studio_store = store or StudioStore()
+    voice_engine = engine or VoiceEngine(idle_timeout_seconds=300.0)
+    jobs = JobManager(voice_engine)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            jobs.stop()
+            voice_engine.unload()
+
+    app = FastAPI(title="Voice Studio", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.state.store = studio_store
+    app.state.engine = voice_engine
+    app.state.jobs = jobs
+
+    # ---------------------- System & Engine ---------------------- #
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "engine": voice_engine.status(),
+            "counts": {
+                "voices": len(studio_store.list_voices()),
+                "takes": len(studio_store.list_takes()),
+                "projects": len(studio_store.list_projects()),
+            },
+        }
+
+    @app.get("/api/prompts")
+    def get_recording_prompts() -> dict[str, Any]:
+        return {"prompts": RECORDING_PROMPTS}
+
+    @app.post("/api/engine/unload")
+    def unload_engine() -> dict[str, Any]:
+        ok = voice_engine.unload()
+        if not ok:
+            raise HTTPException(status_code=409, detail="Cannot unload model while a job is running.")
+        return {"unloaded": True, "engine": voice_engine.status()}
+
+    # ---------------------- Voice Library ---------------------- #
+
+    @app.get("/api/voices")
+    def list_voices() -> dict[str, Any]:
+        return {"voices": studio_store.list_voices()}
+
+    @app.post("/api/voices", status_code=201)
+    async def create_voice(
+        name: Annotated[str, Form()],
+        ref_text: Annotated[str, Form()],
+        audio: Annotated[UploadFile, File()],
+        description: Annotated[str, Form()] = "",
+        tags: Annotated[str, Form()] = "",
+        is_default: Annotated[bool, Form()] = False,
+    ) -> dict[str, Any]:
+        suffix = Path(audio.filename or "recording.wav").suffix.lower() or ".wav"
+        if suffix not in SUPPORTED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{suffix}'. Supported: {', '.join(sorted(SUPPORTED_UPLOAD_EXTENSIONS))}",
+            )
+
+        raw_bytes = await audio.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw_bytes) == 0:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Audio file exceeds the 50 MB limit.")
+
+        tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_in = Path(tmp_dir) / f"upload{suffix}"
+            tmp_in.write_bytes(raw_bytes)
+            try:
+                voice = studio_store.create_voice_from_file(
+                    name=name,
+                    ref_text=ref_text,
+                    source_audio_path=tmp_in,
+                    description=description,
+                    tags=tag_list,
+                    is_default=is_default,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"voice": voice}
+
+    @app.patch("/api/voices/{voice_id}")
+    def update_voice(voice_id: str, payload: VoiceUpdateRequest) -> dict[str, Any]:
+        try:
+            voice = studio_store.update_voice(
+                voice_id,
+                name=payload.name,
+                ref_text=payload.ref_text,
+                description=payload.description,
+                tags=payload.tags,
+                is_default=payload.is_default,
+            )
+            return {"voice": voice}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/voices/{voice_id}")
+    def delete_voice(voice_id: str) -> dict[str, Any]:
+        try:
+            studio_store.delete_voice(voice_id)
+            return {"deleted": voice_id}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/voices/{voice_id}/audio")
+    def get_voice_audio(voice_id: str) -> FileResponse:
+        try:
+            path = studio_store.get_voice_audio_path(voice_id)
+            return FileResponse(path, media_type="audio/wav", filename=f"{voice_id}.wav")
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/voices/{voice_id}/waveform")
+    def get_voice_waveform(voice_id: str, bins: int = Query(default=200, ge=32, le=800)) -> dict[str, Any]:
+        try:
+            path = studio_store.get_voice_audio_path(voice_id)
+            return compute_waveform_peaks(path, num_bins=bins)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---------------------- Takes & Word-Level Fine-Tuning ---------------------- #
+
+    @app.get("/api/takes")
+    def list_takes(
+        voice_id: str | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {"takes": studio_store.list_takes(voice_id=voice_id, project_id=project_id)}
+
+    @app.get("/api/takes/{take_id}")
+    def get_take(take_id: str) -> dict[str, Any]:
+        try:
+            take = studio_store.get_take(take_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not take:
+            raise HTTPException(status_code=404, detail=f"Take not found: {take_id}")
+        return {"take": take}
+
+    @app.delete("/api/takes/{take_id}")
+    def delete_take(take_id: str) -> dict[str, Any]:
+        try:
+            studio_store.delete_take(take_id)
+            return {"deleted": take_id}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/takes/{take_id}/audio")
+    def get_take_audio(take_id: str) -> FileResponse:
+        try:
+            path = studio_store.get_take_audio_path(take_id)
+            return FileResponse(path, media_type="audio/wav", filename=f"{take_id}.wav")
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/takes/{take_id}/waveform")
+    def get_take_waveform(take_id: str, bins: int = Query(default=280, ge=32, le=800)) -> dict[str, Any]:
+        try:
+            path = studio_store.get_take_audio_path(take_id)
+            return compute_waveform_peaks(path, num_bins=bins)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/generate", status_code=202)
+    def generate_audio(payload: GenerateRequest) -> dict[str, Any]:
+        try:
+            voice = studio_store.get_voice(payload.voice_id)
+            if not voice:
+                raise HTTPException(status_code=404, detail=f"Voice not found: {payload.voice_id}")
+            ref_path = studio_store.get_voice_audio_path(payload.voice_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        def _work(progress_cb: Callable[[str], None]) -> dict[str, Any]:
+            take_id, filename, out_path = studio_store.allocate_take_file()
+            _wav, sr, seed_used = voice_engine.synthesize(
+                ref_path,
+                voice["ref_text"],
+                payload.text,
+                seed=payload.seed,
+                speed=payload.speed,
+                cfg_strength=payload.cfg_strength,
+                nfe_step=payload.nfe_step,
+                file_wave=out_path,
+                progress_cb=progress_cb,
+            )
+            duration, actual_sr, _ch = inspect_audio(out_path)
+            take = studio_store.register_take(
+                take_id=take_id,
+                voice_id=voice["id"],
+                text=payload.text,
+                audio_filename=filename,
+                duration_sec=duration,
+                sample_rate=actual_sr or sr,
+                seed=seed_used,
+                speed=payload.speed,
+                cfg_strength=payload.cfg_strength,
+                nfe_step=payload.nfe_step,
+                project_id=payload.project_id,
+                chunk_id=payload.chunk_id,
+                label=payload.label or f"{voice['name']} take",
+            )
+            return {"take": take}
+
+        job = jobs.submit(
+            "generate",
+            {
+                "voice_id": voice["id"],
+                "voice_name": voice["name"],
+                "project_id": payload.project_id,
+                "chunk_id": payload.chunk_id,
+                "text_preview": payload.text[:80],
+            },
+            _work,
+        )
+        return {"job": job}
+
+    @app.post("/api/takes/{take_id}/edit", status_code=202)
+    def fine_tune_take(take_id: str, payload: FineTuneTakeRequest) -> dict[str, Any]:
+        try:
+            source_take = studio_store.get_take(take_id)
+            if not source_take:
+                raise HTTPException(status_code=404, detail=f"Take not found: {take_id}")
+            source_path = studio_store.get_take_audio_path(take_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        regions = [
+            EditRegion(
+                start_sec=r.start_sec,
+                end_sec=r.end_sec,
+                fix_duration_sec=r.fix_duration_sec,
+            )
+            for r in payload.regions
+        ]
+        # Fail fast on invalid time spans before queuing a heavy model job.
+        from .engine import validate_edit_regions
+
+        try:
+            duration_sec, _sr, _ch = inspect_audio(source_path)
+            ordered = validate_edit_regions(regions, duration_sec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        region_dicts = [
+            {
+                "start_sec": r.start_sec,
+                "end_sec": r.end_sec,
+                "fix_duration_sec": r.fix_duration_sec,
+            }
+            for r in ordered
+        ]
+
+        def _work(progress_cb: Callable[[str], None]) -> dict[str, Any]:
+            new_take_id, filename, out_path = studio_store.allocate_take_file()
+            _wav, sr, seed_used = voice_engine.edit_speech(
+                source_path,
+                payload.target_text,
+                ordered,
+                seed=payload.seed,
+                cfg_strength=payload.cfg_strength,
+                nfe_step=payload.nfe_step,
+                file_wave=out_path,
+                progress_cb=progress_cb,
+            )
+            new_duration, actual_sr, _ch = inspect_audio(out_path)
+            project_id = source_take.get("project_id") if payload.promote_to_chunk else None
+            chunk_id = source_take.get("chunk_id") if payload.promote_to_chunk else None
+            take = studio_store.register_take(
+                take_id=new_take_id,
+                voice_id=source_take["voice_id"],
+                text=payload.target_text,
+                audio_filename=filename,
+                duration_sec=new_duration,
+                sample_rate=actual_sr or sr,
+                seed=seed_used,
+                speed=source_take.get("speed", 1.0),
+                cfg_strength=payload.cfg_strength,
+                nfe_step=payload.nfe_step,
+                project_id=project_id,
+                chunk_id=chunk_id,
+                source_take_id=source_take["id"],
+                edit_regions=region_dicts,
+                label=payload.label or f"Fine-tuned ({ordered[0].start_sec:.2f}s-{ordered[0].end_sec:.2f}s)",
+            )
+            return {"take": take}
+
+        job = jobs.submit(
+            "word_edit",
+            {
+                "source_take_id": take_id,
+                "regions": region_dicts,
+                "text_preview": payload.target_text[:80],
+            },
+            _work,
+        )
+        return {"job": job}
+
+    # ---------------------- Projects / Monologue Scripts ---------------------- #
+
+    @app.get("/api/projects")
+    def list_projects() -> dict[str, Any]:
+        return {"projects": studio_store.list_projects()}
+
+    @app.post("/api/projects", status_code=201)
+    def create_project(payload: ProjectCreateRequest) -> dict[str, Any]:
+        try:
+            if not studio_store.get_voice(payload.voice_id):
+                raise HTTPException(status_code=404, detail=f"Voice not found: {payload.voice_id}")
+            project = studio_store.create_project(
+                name=payload.name,
+                voice_id=payload.voice_id,
+                pause_seconds=payload.pause_seconds,
+                chunks=[c.model_dump() for c in payload.chunks],
+            )
+            return {"project": project}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/projects/{project_id}")
+    def update_project(project_id: str, payload: ProjectUpdateRequest) -> dict[str, Any]:
+        try:
+            project = studio_store.update_project(
+                project_id,
+                name=payload.name,
+                voice_id=payload.voice_id,
+                pause_seconds=payload.pause_seconds,
+            )
+            return {"project": project}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str) -> dict[str, Any]:
+        try:
+            studio_store.delete_project(project_id)
+            return {"deleted": project_id}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/chunks", status_code=201)
+    def add_chunk(project_id: str, payload: ChunkInput) -> dict[str, Any]:
+        try:
+            chunk = studio_store.add_chunk(
+                project_id,
+                text=payload.text,
+                seed=payload.seed,
+                speed=payload.speed,
+                cfg_strength=payload.cfg_strength,
+                nfe_step=payload.nfe_step,
+            )
+            return {"chunk": chunk}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/projects/{project_id}/chunks/{chunk_id}")
+    def update_chunk(project_id: str, chunk_id: str, payload: ChunkUpdateRequest) -> dict[str, Any]:
+        try:
+            chunk = studio_store.update_chunk(
+                project_id,
+                chunk_id,
+                text=payload.text,
+                seed=payload.seed,
+                speed=payload.speed,
+                cfg_strength=payload.cfg_strength,
+                nfe_step=payload.nfe_step,
+                active_take_id=payload.active_take_id,
+            )
+            return {"chunk": chunk}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/projects/{project_id}/chunks/{chunk_id}")
+    def delete_chunk(project_id: str, chunk_id: str) -> dict[str, Any]:
+        try:
+            studio_store.delete_chunk(project_id, chunk_id)
+            return {"deleted": chunk_id}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/stitch")
+    def stitch_project(project_id: str, payload: StitchRequest | None = None) -> dict[str, Any]:
+        try:
+            proj = studio_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not proj:
+            raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
+
+        pause_sec = (
+            payload.pause_seconds
+            if payload is not None and payload.pause_seconds is not None
+            else proj.get("pause_seconds", 0.45)
+        )
+
+        wav_paths: list[Path] = []
+        missing_indices: list[int] = []
+        for idx, chunk in enumerate(proj["chunks"], start=1):
+            take_id = chunk.get("active_take_id")
+            if not take_id:
+                missing_indices.append(idx)
+                continue
+            try:
+                wav_paths.append(studio_store.get_take_audio_path(take_id))
+            except (KeyError, FileNotFoundError):
+                missing_indices.append(idx)
+
+        if not wav_paths:
+            raise HTTPException(status_code=400, detail="Generate at least one line before stitching.")
+
+        filename = f"{project_id}_master.wav"
+        out_path = studio_store.exports_dir / filename
+        duration_sec, sample_rate = stitch_wav_files(wav_paths, out_path, pause_seconds=pause_sec)
+        updated = studio_store.set_project_stitched(project_id, filename, duration_sec)
+        return {
+            "project": updated,
+            "stitched_duration_sec": duration_sec,
+            "sample_rate": sample_rate,
+            "included_count": len(wav_paths),
+            "missing_chunks": missing_indices,
+        }
+
+    @app.get("/api/projects/{project_id}/stitched")
+    def get_stitched_audio(project_id: str) -> FileResponse:
+        try:
+            path = studio_store.get_project_stitched_path(project_id)
+            return FileResponse(path, media_type="audio/wav", filename=f"{project_id}_master.wav")
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---------------------- Jobs ---------------------- #
+
+    @app.get("/api/jobs")
+    def list_jobs() -> dict[str, Any]:
+        return {"jobs": jobs.list_jobs(), "engine": voice_engine.status()}
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str) -> dict[str, Any]:
+        job = jobs.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return {"job": job, "engine": voice_engine.status()}
+
+    # ---------------------- Static Frontend ---------------------- #
+
+    dist_dir = frontend_dist or (PROJECT_ROOT / "frontend" / "dist")
+    if dist_dir.exists() and (dist_dir / "index.html").exists():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str) -> FileResponse:
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found.")
+            candidate = (dist_dir / full_path).resolve()
+            if candidate.is_file() and str(candidate).startswith(str(dist_dir.resolve())):
+                return FileResponse(candidate)
+            return FileResponse(dist_dir / "index.html")
+
+    return app
+
+
+def run_studio(host: str = "127.0.0.1", port: int = 8765, idle_timeout: float = 300.0) -> None:
+    import uvicorn
+
+    app = create_app(engine=VoiceEngine(idle_timeout_seconds=idle_timeout))
+    uvicorn.run(app, host=host, port=port, log_level="info")
