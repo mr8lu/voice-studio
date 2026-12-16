@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import tempfile
@@ -78,6 +79,29 @@ def _validate_id(value: str) -> str:
     return value
 
 
+def resolve_default_data_dir(
+    *,
+    workspace_root: Path | None = None,
+    project_root: Path = PROJECT_ROOT,
+) -> Path:
+    """Resolve runtime studio_data storage across git checkouts and installed wheels."""
+    if workspace_root is not None:
+        return workspace_root / "studio_data"
+
+    env_dir = os.environ.get("VOICE_STUDIO_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+
+    if (project_root / "pyproject.toml").is_file():
+        return project_root / "studio_data"
+
+    if platform.system() == "Darwin":
+        return Path.home() / "Library" / "Application Support" / "VoiceStudio"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")
+    return base / "voice-studio"
+
+
 class StudioStore:
     """Lightweight JSON + filesystem store for voice clones, takes, and scripts.
 
@@ -91,8 +115,13 @@ class StudioStore:
         workspace_root: str | Path | None = None,
         bootstrap: bool = True,
     ) -> None:
-        self.workspace_root = Path(workspace_root) if workspace_root is not None else PROJECT_ROOT
-        self.data_dir = Path(data_dir) if data_dir is not None else (self.workspace_root / "studio_data")
+        explicit_ws = Path(workspace_root) if workspace_root is not None else None
+        self.workspace_root = explicit_ws if explicit_ws is not None else PROJECT_ROOT
+        self.data_dir = (
+            Path(data_dir)
+            if data_dir is not None
+            else resolve_default_data_dir(workspace_root=explicit_ws)
+        )
         self.voices_dir = self.data_dir / "voices"
         self.snippets_dir = self.data_dir / "snippets"
         self.lora_dir = self.data_dir / "lora"

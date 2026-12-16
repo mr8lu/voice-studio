@@ -102,14 +102,32 @@ uv run python scripts/run_mutation_tests.py
 
 ## Release & Versioning Checklist
 
-1. Update the version string in the root `VERSION` file (for example `0.3.0` -> `0.4.0`), `pyproject.toml`, and `frontend/package.json`.
-   - `tests/test_studio.py` enforces that `VERSION`, `pyproject.toml`, `frontend/package.json`, `voice_monologue.__version__`, and `GET /api/health` stay in lockstep.
-2. Rebuild the frontend bundle so `__APP_VERSION__` embeds the new version:
+1. Update the version string in the root `VERSION` file (for example `0.3.1` -> `0.4.0`), `pyproject.toml`, `frontend/package.json`, and the version badge in `README.md`.
+   - `tests/test_studio.py` enforces that `VERSION`, `pyproject.toml`, `frontend/package.json`, `README.md`, `voice_monologue.__version__`, and `GET /api/health` stay in lockstep.
+2. Build and stage the production frontend bundle so `__APP_VERSION__` and packaged wheel assets embed the new version:
    ```bash
-   npm --prefix frontend run build
+   uv run python scripts/bundle_frontend.py
    ```
 3. Regenerate `CHANGELOG.md` automatically (never hand-edit `CHANGELOG.md`):
    ```bash
    uv run python scripts/generate_changelog.py
    ```
-4. Re-run `uv run pytest -q` and commit with a clear Conventional Commit subject (`feat: ...`, `fix: ...`, `docs: ...`).
+4. Verify lint, tests, and standalone wheel contents, then commit and tag to trigger `.github/workflows/release.yml`:
+   ```bash
+   uv run ruff check src/ tests/ scripts/
+   uv run pytest -q
+   uv build && uv run python scripts/bundle_frontend.py --verify-wheels
+   git add VERSION pyproject.toml frontend/package.json README.md CHANGELOG.md
+   git commit -m "chore(release): bump version to v0.4.0"
+   git tag v0.4.0
+   git push origin main --tags
+   ```
+
+---
+
+## GitHub-Native CI/CD & Security Settings
+
+- **`.github/workflows/ci.yml`**: Runs on pushes and pull requests to `main` (including Dependabot PRs) to enforce zero tracked audio/checkpoint files, TypeScript + Vite SPA compilation, `macos-latest` Ruff + `pytest` E2E verification, wheel asset verification, and `actions/dependency-review-action@v4`.
+- **`.github/workflows/codeql.yml`**: Runs GitHub CodeQL (`security-extended`) for `python` and `javascript-typescript` on every push, PR, and weekly schedule.
+- **`.github/dependabot.yml`**: Monitors `uv` (`pyproject.toml` / `uv.lock`), `npm` (`frontend/`), and `github-actions` ecosystems for security advisories and weekly grouped minor/patch updates.
+- **Repository Settings Prerequisite**: In GitHub `Settings -> Code security`, ensure **Dependency graph**, **Dependabot alerts**, and **Dependabot security updates** are enabled.

@@ -67,6 +67,11 @@ def studio_main() -> None:
         default=300.0,
         help="Automatically unload F5-TTS weights after N idle seconds (0 to disable). Default: 300s.",
     )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Custom storage directory for voice profiles, takes, and LoRA adapters.",
+    )
     args = parser.parse_args()
     print(f"Starting Voice Studio at http://{args.host}:{args.port} (lazy model loading enabled)")
-    run_studio(host=args.host, port=args.port, idle_timeout=args.idle_unload)
+    run_studio(host=args.host, port=args.port, idle_timeout=args.idle_unload, data_dir=args.data_dir)

@@ -1125,6 +1125,9 @@ def test_version_file_sync_and_docs_hygiene(tmp_path: Path, monkeypatch: pytest.
         text = doc_path.read_text(encoding="utf-8")
         assert "\u2014" not in text, f"Found forbidden em dash in {rel_doc}"
 
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert f"version-{canonical_version}-" in readme_text, "README.md version badge is out of sync with VERSION"
+
 
 def test_exact_boundary_invariants_for_hardware_validation_and_lora(tmp_path: Path) -> None:
     import torch
@@ -1694,10 +1697,101 @@ def test_e2e_real_f5_cfm_dit_pipeline_and_api_without_torchcodec_or_ffmpeg(
         assert ft_job["status"] == "completed", f"Fine-tune job failed: {ft_job}"
 
 
+def test_wheel_packaging_paths_and_github_cicd_hygiene(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    import zipfile
 
+    from voice_monologue import engine as engine_mod
+    from voice_monologue import store as store_mod
+    from voice_monologue.server import resolve_frontend_dist
+    from voice_monologue.store import resolve_default_data_dir
 
+    repo_root = engine_mod.PROJECT_ROOT
 
+    # 1. Data directory resolution across repo checkout, env override, and installed wheel modes
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    (fake_repo / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    monkeypatch.delenv("VOICE_STUDIO_DATA_DIR", raising=False)
+    assert resolve_default_data_dir(project_root=fake_repo) == fake_repo / "studio_data"
 
+    explicit_ws = tmp_path / "ws"
+    assert resolve_default_data_dir(workspace_root=explicit_ws, project_root=fake_repo) == explicit_ws / "studio_data"
 
+    installed_site = tmp_path / "site_packages_parent"
+    installed_site.mkdir()
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
 
+    monkeypatch.setattr(store_mod.platform, "system", lambda: "Darwin")
+    assert resolve_default_data_dir(project_root=installed_site) == (
+        fake_home / "Library" / "Application Support" / "VoiceStudio"
+    )
 
+    monkeypatch.setattr(store_mod.platform, "system", lambda: "Linux")
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    assert resolve_default_data_dir(project_root=installed_site) == fake_home / ".local" / "share" / "voice-studio"
+
+    monkeypatch.setenv("VOICE_STUDIO_DATA_DIR", str(tmp_path / "custom_data"))
+    assert resolve_default_data_dir(project_root=installed_site) == tmp_path / "custom_data"
+
+    # 2. Frontend static asset fallback from repo frontend/dist to packaged voice_monologue/static
+    pkg_static = tmp_path / "pkg_static"
+    pkg_static.mkdir()
+    (pkg_static / "index.html").write_text("<html>packaged</html>", encoding="utf-8")
+    assert resolve_frontend_dist(project_root=installed_site, package_static_dir=pkg_static) == pkg_static
+
+    repo_dist = installed_site / "frontend" / "dist"
+    repo_dist.mkdir(parents=True)
+    (repo_dist / "index.html").write_text("<html>repo</html>", encoding="utf-8")
+    assert resolve_frontend_dist(project_root=installed_site, package_static_dir=pkg_static) == repo_dist
+
+    # 3. Verify scripts/bundle_frontend.py and scripts/extract_release_notes.py helpers
+    bundle_spec = importlib.util.spec_from_file_location("bundle_frontend", repo_root / "scripts" / "bundle_frontend.py")
+    assert bundle_spec and bundle_spec.loader
+    bundle_mod = importlib.util.module_from_spec(bundle_spec)
+    bundle_spec.loader.exec_module(bundle_mod)
+
+    wheel_dir = tmp_path / "wheels"
+    wheel_dir.mkdir()
+    good_whl = wheel_dir / "voice_monologue-0.3.1-py3-none-any.whl"
+    with zipfile.ZipFile(good_whl, "w") as zf:
+        zf.writestr("voice_monologue/static/index.html", "<html></html>")
+        zf.writestr("voice_monologue/native/apple_transcribe.swift", "// swift")
+    assert bundle_mod.verify_built_wheels(wheel_dir) == [good_whl]
+
+    notes_spec = importlib.util.spec_from_file_location(
+        "extract_release_notes",
+        repo_root / "scripts" / "extract_release_notes.py",
+    )
+    assert notes_spec and notes_spec.loader
+    notes_mod = importlib.util.module_from_spec(notes_spec)
+    notes_spec.loader.exec_module(notes_mod)
+
+    sample_changelog = tmp_path / "CHANGELOG.md"
+    sample_changelog.write_text(
+        "# Changelog\n\n## [0.3.1] - 2026-12-16\n\n### Fixed\n- Pure soundfile synthesis.\n\n## [0.3.0] - 2026-12-15\n- Prior.\n",
+        encoding="utf-8",
+    )
+    rendered_notes = notes_mod.extract_release_notes("v0.3.1", changelog_path=sample_changelog)
+    assert "Pure soundfile synthesis." in rendered_notes
+    assert "Prior." not in rendered_notes
+    assert "voice_monologue-0.3.1-py3-none-any.whl" in rendered_notes
+
+    # 4. Validate GitHub-native CI/CD & Dependabot configuration files
+    cicd_files = {
+        ".github/dependabot.yml": ("package-ecosystem: \"uv\"", "package-ecosystem: \"npm\"", "github-actions"),
+        ".github/workflows/ci.yml": ("actions/dependency-review-action@v4", "astral-sh/setup-uv@v5", "pytest"),
+        ".github/workflows/codeql.yml": ("github/codeql-action/init@v3", "github/codeql-action/analyze@v3"),
+        ".github/workflows/release.yml": ("gh release create", "extract_release_notes.py", "verify-wheels"),
+    }
+    for rel_path, expected_tokens in cicd_files.items():
+        cfg_path = repo_root / rel_path
+        assert cfg_path.is_file(), f"Missing CI/CD configuration: {rel_path}"
+        raw = cfg_path.read_text(encoding="utf-8")
+        assert "\u2014" not in raw, f"Found forbidden em dash in {rel_path}"
+        for token in expected_tokens:
+            assert token in raw, f"Expected {token!r} in {rel_path}"

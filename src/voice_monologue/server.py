@@ -310,6 +310,26 @@ class JobManager:
                 self._queue.task_done()
 
 
+PACKAGE_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def resolve_frontend_dist(
+    frontend_dist: Path | None = None,
+    *,
+    project_root: Path = PROJECT_ROOT,
+    package_static_dir: Path = PACKAGE_STATIC_DIR,
+) -> Path:
+    """Locate compiled SPA assets from explicit path, repo frontend/dist, or packaged static dir."""
+    if frontend_dist is not None:
+        return frontend_dist
+    repo_dist = project_root / "frontend" / "dist"
+    if (repo_dist / "index.html").is_file():
+        return repo_dist
+    if (package_static_dir / "index.html").is_file():
+        return package_static_dir
+    return repo_dist
+
+
 def create_app(
     *,
     store: StudioStore | None = None,
@@ -1528,7 +1548,7 @@ def create_app(
 
     # ---------------------- Static Frontend ---------------------- #
 
-    dist_dir = frontend_dist or (PROJECT_ROOT / "frontend" / "dist")
+    dist_dir = resolve_frontend_dist(frontend_dist)
     if dist_dir.exists() and (dist_dir / "index.html").exists():
         assets_dir = dist_dir / "assets"
         if assets_dir.exists():
@@ -1547,8 +1567,14 @@ def create_app(
     return app
 
 
-def run_studio(host: str = "127.0.0.1", port: int = 8765, idle_timeout: float = 300.0) -> None:
+def run_studio(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    idle_timeout: float = 300.0,
+    data_dir: str | Path | None = None,
+) -> None:
     import uvicorn
 
-    app = create_app(engine=VoiceEngine(idle_timeout_seconds=idle_timeout))
+    store = StudioStore(data_dir=data_dir) if data_dir is not None else None
+    app = create_app(store=store, engine=VoiceEngine(idle_timeout_seconds=idle_timeout))
     uvicorn.run(app, host=host, port=port, log_level="info")

@@ -2,6 +2,7 @@
 name = "voice-monologue"
 version = "0.3.1"
 description = "Local-first voice cloning library and word-level speech fine-tuning studio powered by F5-TTS"
+readme = "README.md"
 authors = [
     { name = "mr8lu", email = "86254153+mr8lu@users.noreply.github.com" }
 ]
@@ -17,6 +18,12 @@ dependencies = [
     "torchaudio>=2.11.1",
     "uvicorn[standard]>=0.58.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/mr8lu/voice-studio"
+Repository = "https://github.com/mr8lu/voice-studio"
+Issues = "https://github.com/mr8lu/voice-studio/issues"
+Changelog = "https://github.com/mr8lu/voice-studio/blob/main/CHANGELOG.md"
 
 [project.scripts]
 voice-monologue = "voice_monologue:main"
