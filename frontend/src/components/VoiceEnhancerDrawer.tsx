@@ -188,7 +188,7 @@ export function VoiceEnhancerDrawer({
       if (refText.trim() && refText.trim() !== voice.ref_text) {
         await api.updateVoice(voice.id, { ref_text: refText.trim() });
       }
-      const safeSteps = Math.min(loraSteps, limits.max_lora_steps);
+      const safeSteps = Math.max(10, Math.min(loraSteps || limits.recommended_lora_steps, limits.max_lora_steps));
       const { job } = await api.trainVoiceLora(voice.id, {
         rank: loraRank,
         alpha: loraRank * 2,
@@ -581,18 +581,43 @@ export function VoiceEnhancerDrawer({
                   </div>
                   <div className="field">
                     <label htmlFor="prep-steps">Steps (max {limits.max_lora_steps})</label>
-                    <input
-                      id="prep-steps"
-                      type="number"
-                      min={10}
-                      max={limits.max_lora_steps}
-                      step={10}
-                      className="input mono"
-                      value={loraSteps}
-                      onChange={(e) =>
-                        setLoraSteps(Math.min(limits.max_lora_steps, Math.max(10, Number(e.target.value))))
-                      }
-                    />
+                    <div className="range-row">
+                      <input
+                        aria-label="Training steps slider"
+                        type="range"
+                        min={10}
+                        max={limits.max_lora_steps}
+                        step={5}
+                        value={Math.min(limits.max_lora_steps, Math.max(10, loraSteps || 10))}
+                        onChange={(e) => setLoraSteps(Number(e.target.value))}
+                      />
+                      <input
+                        id="prep-steps"
+                        type="number"
+                        min={10}
+                        max={limits.max_lora_steps}
+                        step={5}
+                        className="input mono"
+                        style={{ width: "86px", textAlign: "right", padding: "7px 10px" }}
+                        value={loraSteps}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          if (raw === "") {
+                            setLoraSteps(0);
+                            return;
+                          }
+                          const parsed = Math.round(Number(raw));
+                          if (!Number.isNaN(parsed)) {
+                            setLoraSteps(Math.min(limits.max_lora_steps, Math.max(0, parsed)));
+                          }
+                        }}
+                        onBlur={() =>
+                          setLoraSteps((prev) =>
+                            Math.min(limits.max_lora_steps, Math.max(10, prev || limits.recommended_lora_steps)),
+                          )
+                        }
+                      />
+                    </div>
                   </div>
                 </div>
                 <div className="field" style={{ maxWidth: "200px" }}>

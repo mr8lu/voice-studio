@@ -290,7 +290,7 @@ def _paired_rl_flow_step(
 
     Returns `(total_loss, raw_policy_mse, step_reward, ref_mse)`.
     """
-    text_list = [text_item] if isinstance(text_item, str) else list(text_item)
+    text_batch = [text_item]
 
     if hasattr(cfm_model, "mel_spec") and hasattr(cfm_model, "frac_lengths_mask"):
         from f5_tts.model.utils import (
@@ -308,9 +308,9 @@ def _paired_rl_flow_step(
 
         vocab_map = getattr(cfm_model, "vocab_char_map", None)
         if vocab_map is not None:
-            text_tensor = list_str_to_idx(text_list, vocab_map).to(device)
+            text_tensor = list_str_to_idx(text_batch, vocab_map).to(device)
         else:
-            text_tensor = list_str_to_tensor(text_list).to(device)
+            text_tensor = list_str_to_tensor(text_batch).to(device)
 
         lens = torch.full((batch,), seq_len, device=device)
         mask = lens_to_mask(lens, length=seq_len)
@@ -380,11 +380,11 @@ def _paired_rl_flow_step(
     # Fallback path for synthetic/mock nn.Module test harnesses without CFM mel_spec internals
     with torch.no_grad():
         set_lora_scale(transformer, 0.0)
-        ref_loss, _, _ = cfm_model(inp=wave_batch, text=text_list)
+        ref_loss, _, _ = cfm_model(inp=wave_batch, text=text_batch)
         ref_mse_val = float(ref_loss.detach().cpu().item())
 
     set_lora_scale(transformer, 1.0)
-    pol_loss, _, _ = cfm_model(inp=wave_batch, text=text_list)
+    pol_loss, _, _ = cfm_model(inp=wave_batch, text=text_batch)
     pol_mse_val = float(pol_loss.detach().cpu().item())
     rel_gain = max(-1.0, min(1.0, (ref_mse_val - pol_mse_val) / (ref_mse_val + 1e-4)))
     adv_weight = max(0.35, min(2.2, clip_reward * (1.0 - 0.35 * rel_gain)))

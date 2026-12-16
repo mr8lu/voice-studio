@@ -962,7 +962,7 @@ def test_rl_advantage_flow_lora_training_across_multi_clips(tmp_path: Path) -> N
 
     from voice_monologue.lora import compute_clip_quality_reward, train_voice_lora
 
-    class _MiniAttentionBlock(nn.Module):
+    class _MiniDiT(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.to_q = nn.Linear(16, 16)
@@ -970,21 +970,36 @@ def test_rl_advantage_flow_lora_training_across_multi_clips(tmp_path: Path) -> N
             self.to_v = nn.Linear(16, 16)
             self.to_out = nn.Sequential(nn.Linear(16, 16))
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            h = torch.tanh(self.to_q(x) + self.to_k(x) + self.to_v(x))
+        def forward(
+            self,
+            *,
+            x: torch.Tensor,
+            cond: torch.Tensor,
+            text: torch.Tensor,
+            time: torch.Tensor,
+            drop_audio_cond: bool,
+            drop_text: bool,
+            mask: torch.Tensor,
+        ) -> torch.Tensor:
+            assert text.shape[0] == x.shape[0], f"Batch mismatch: text={text.shape}, x={x.shape}"
+            h = torch.tanh(self.to_q(x) + self.to_k(cond) + self.to_v(x))
             return self.to_out(h)
+
+    class _MockMel(nn.Module):
+        def forward(self, wave: torch.Tensor) -> torch.Tensor:
+            frames = max(16, wave.shape[-1] // 256)
+            trimmed = wave[:, : frames * 16]
+            return trimmed.reshape(wave.shape[0], 16, frames)
 
     class _MockCFM(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.transformer = _MiniAttentionBlock()
-
-        def forward(self, inp: torch.Tensor, text: list[str]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            pooled = inp[:, :1600].reshape(inp.shape[0], -1, 16)
-            target = torch.sin(pooled * 2.0)
-            pred = self.transformer(pooled)
-            loss = torch.mean((pred - target) ** 2)
-            return loss, pooled, pred
+            self.mel_spec = _MockMel()
+            self.frac_lengths_mask = (0.7, 1.0)
+            self.vocab_char_map = {chr(c): i for i, c in enumerate(range(32, 127), start=1)}
+            self.audio_drop_prob = 0.2
+            self.cond_drop_prob = 0.1
+            self.transformer = _MiniDiT()
 
     clip_a = tmp_path / "clip_a.wav"
     clip_b = tmp_path / "clip_b.wav"
