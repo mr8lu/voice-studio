@@ -97,11 +97,10 @@ export function VoiceLibraryView({
     try {
       const { transcription } = await api.transcribeAudioFile(blob, filename);
       setPreviewStt(transcription);
+      const primarySplit = transcription.recommended_splits?.find((s) => s.is_primary);
       const cropText =
-        nextAutoCrop &&
-        transcription.duration_sec > limits.ideal_max_ref_sec &&
-        transcription.recommended_crop?.text
-          ? transcription.recommended_crop.text
+        nextAutoCrop && transcription.duration_sec > limits.max_snippet_sec
+          ? primarySplit?.text || transcription.recommended_crop?.text || transcription.text
           : transcription.text;
       if (cropText) {
         setRefText(cropText);
@@ -212,6 +211,8 @@ export function VoiceLibraryView({
           steps: Math.min(loraSteps, limits.max_lora_steps),
           learning_rate: loraLr,
           include_primary: true,
+          use_rl: true,
+          auto_split_long: true,
         });
         onJobCreated(job);
       }
@@ -237,22 +238,21 @@ export function VoiceLibraryView({
   };
 
   const handleQuickQueueTrain = async (voice: VoiceProfile) => {
-    if (voice.duration_sec > limits.max_snippet_sec) {
-      setPrepVoiceId(voice.id);
-      return;
-    }
     setQuickTrainingId(voice.id);
     try {
       const { job } = await api.trainVoiceLora(voice.id, {
         rank: limits.recommended_lora_rank,
         alpha: limits.recommended_lora_rank * 2,
         steps: limits.recommended_lora_steps,
-        learning_rate: 0.0001,
+        learning_rate: 0.00015,
         include_primary: true,
+        use_rl: true,
+        auto_split_long: true,
       });
       onJobCreated(job);
+      await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to queue LoRA training.");
+      onError(err instanceof Error ? err.message : "Failed to queue RL-LoRA training.");
     } finally {
       setQuickTrainingId(null);
     }
@@ -539,13 +539,22 @@ export function VoiceLibraryView({
               value={refText}
               onChange={(e) => setRefText(e.target.value)}
             />
+            {previewStt && (
+              <span className="field-hint">
+                {previewStt.duration_sec > limits.max_snippet_sec && previewStt.recommended_splits?.length
+                  ? autoCrop
+                    ? `Over ${limits.max_snippet_sec}s (${formatSec(previewStt.duration_sec)}) · Will auto-split into 1 primary clip + ${Math.max(0, previewStt.recommended_splits.length - 1)} training snippets.`
+                    : `Over ${limits.max_snippet_sec}s (${formatSec(previewStt.duration_sec)}) · Auto-split disabled.`
+                  : `Sub-limit (${formatSec(previewStt.duration_sec)} <= ${limits.max_snippet_sec}s) · Kept intact as-is.`}
+              </span>
+            )}
           </div>
 
           <details className="disclosure">
             <summary>
               <span>
-                Configuration · Hardware Defaults (Rank {loraRank} · {loraSteps} steps ·{" "}
-                {autoCrop ? "Smart crop on" : "Full clip"})
+                Configuration · RL-LoRA Defaults (Rank {loraRank} · {loraSteps} steps ·{" "}
+                {autoCrop ? "Auto-split long clips" : "Keep single clip"})
               </span>
               <span className="mono" style={{ fontSize: "11.5px" }}>Adjust</span>
             </summary>
@@ -559,17 +568,16 @@ export function VoiceLibraryView({
                       const next = e.target.checked;
                       setAutoCrop(next);
                       if (previewStt) {
+                        const pri = previewStt.recommended_splits?.find((s) => s.is_primary);
                         const txt =
-                          next &&
-                          previewStt.duration_sec > limits.ideal_max_ref_sec &&
-                          previewStt.recommended_crop?.text
-                            ? previewStt.recommended_crop.text
+                          next && previewStt.duration_sec > limits.max_snippet_sec
+                            ? pri?.text || previewStt.recommended_crop?.text || previewStt.text
                             : previewStt.text;
                         if (txt) setRefText(txt);
                       }
                     }}
                   />
-                  Auto-crop recordings longer than {limits.ideal_max_ref_sec}s to best sentence (keeps backup)
+                  Auto-split recordings over {limits.max_snippet_sec}s into multi-clip training snippets (sub-limit kept as-is)
                 </label>
 
                 <label className="row" style={{ fontSize: "13px", cursor: "pointer" }}>
@@ -659,9 +667,14 @@ export function VoiceLibraryView({
                   <span className={`tag mono ${overHardwareCap ? "tag-danger" : ""}`}>
                     {formatSec(voice.duration_sec)}
                   </span>
+                  {voice.snippets.length > 0 && (
+                    <span className="tag mono">
+                      +{voice.snippets.length} clip{voice.snippets.length !== 1 ? "s" : ""}
+                    </span>
+                  )}
                   {voice.lora_adapter && (
                     <span className={`tag ${voice.lora_adapter.enabled ? "tag-success" : ""}`}>
-                      LoRA r={voice.lora_adapter.rank}
+                      {voice.lora_adapter.use_rl !== false ? "RL-LoRA" : "LoRA"} r={voice.lora_adapter.rank}
                       {voice.lora_adapter.enabled ? "" : " (Off)"}
                     </span>
                   )}
@@ -693,8 +706,8 @@ export function VoiceLibraryView({
                       : quickTrainingId === voice.id
                         ? "Queueing..."
                         : voice.lora_adapter
-                          ? "Retrain"
-                          : "Train"}
+                          ? "RL Retrain"
+                          : "RL Train"}
                   </button>
 
                   <button
@@ -711,7 +724,7 @@ export function VoiceLibraryView({
                     className="btn btn-sm btn-ghost"
                     onClick={() => setPrepVoiceId(voice.id)}
                   >
-                    Trim & Config
+                    Clips & Config
                   </button>
                 </div>
               </div>
@@ -721,8 +734,8 @@ export function VoiceLibraryView({
                   <span>
                     Reference clip is <strong className="mono">{formatSec(voice.duration_sec)}</strong>, exceeding your{" "}
                     {hardware ? `${hardware.chip} (${hardware.memory_gb} GB)` : "system"} safe limit of{" "}
-                    <strong className="mono">{limits.max_safe_ref_sec}s</strong>. Auto-Prepare crops the cleanest 10s
-                    sentence and transcribes it while preserving the full original recording.
+                    <strong className="mono">{limits.max_safe_ref_sec}s</strong>. Auto-Prepare splits the recording into
+                    multiple sentence clips and automatically adds them onto this voice for RL-LoRA training.
                   </span>
                   <button
                     type="button"
@@ -730,7 +743,7 @@ export function VoiceLibraryView({
                     disabled={autoPreparingId === voice.id}
                     onClick={() => void handleAutoPrepare(voice)}
                   >
-                    {autoPreparingId === voice.id ? "Preparing..." : "Auto-Prepare Now"}
+                    {autoPreparingId === voice.id ? "Splitting..." : "Auto-Split & Prepare"}
                   </button>
                 </div>
               )}

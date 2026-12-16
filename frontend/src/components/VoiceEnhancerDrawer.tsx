@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { EditRegion, StudioJob, SystemLimits, VoiceProfile, WaveformData } from "../types";
 import { WaveformEditor, formatSec } from "./WaveformEditor";
@@ -39,12 +39,15 @@ export function VoiceEnhancerDrawer({
   const [denoiseStrength, setDenoiseStrength] = useState(0.35);
   const [trimSilence, setTrimSilence] = useState(true);
 
-  // Hardware-calibrated LoRA defaults
+  // Hardware-calibrated RL-LoRA defaults
   const [loraRank, setLoraRank] = useState<number>(limits.recommended_lora_rank);
   const [loraSteps, setLoraSteps] = useState<number>(limits.recommended_lora_steps);
-  const [loraLr, setLoraLr] = useState<number>(0.0001);
+  const [loraLr, setLoraLr] = useState<number>(0.00015);
+  const [useRl, setUseRl] = useState<boolean>(true);
   const [trainingSubmitting, setTrainingSubmitting] = useState(false);
+  const [uploadingClips, setUploadingClips] = useState(false);
   const [loraScaleDraft, setLoraScaleDraft] = useState<number>(voice.lora_adapter?.scale ?? 1.0);
+  const snippetFileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setRefText(voice.ref_text);
@@ -152,6 +155,33 @@ export function VoiceEnhancerDrawer({
     }
   };
 
+  const handleAddExtraAudio = async (file: File | null) => {
+    if (!file) return;
+    setUploadingClips(true);
+    try {
+      const form = new FormData();
+      form.append("audio", file);
+      form.append("label", file.name.replace(/\.[^.]+$/, ""));
+      form.append("auto_split", "true");
+      await api.addVoiceSnippet(voice.id, form);
+      await onRefresh();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to add training clip.");
+    } finally {
+      setUploadingClips(false);
+      if (snippetFileRef.current) snippetFileRef.current.value = "";
+    }
+  };
+
+  const handleDeleteSnippet = async (snippetId: string) => {
+    try {
+      await api.deleteVoiceSnippet(voice.id, snippetId);
+      await onRefresh();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to remove snippet.");
+    }
+  };
+
   const handleQueueTraining = async () => {
     setTrainingSubmitting(true);
     try {
@@ -165,11 +195,13 @@ export function VoiceEnhancerDrawer({
         steps: safeSteps,
         learning_rate: loraLr,
         include_primary: true,
+        use_rl: useRl,
+        auto_split_long: true,
       });
       onJobCreated(job);
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to queue LoRA training.");
+      onError(err instanceof Error ? err.message : "Failed to queue RL-LoRA training.");
     } finally {
       setTrainingSubmitting(false);
     }
@@ -372,29 +404,119 @@ export function VoiceEnhancerDrawer({
             </details>
           </section>
 
-          {/* Step 2 & 3: Hardware-Calibrated LoRA Training */}
+          {/* Step 2: Multi-Clip Bank & RL-LoRA Training */}
           <section className="card stack" style={{ padding: "18px 20px" }}>
             <div className="row-between">
-              <strong style={{ fontSize: "14px" }}>2. Train Personal LoRA Adapter</strong>
-              <span className="tag mono">Cap: {limits.max_lora_steps} steps</span>
+              <strong style={{ fontSize: "14px" }}>
+                2. Multi-Clip Bank & {useRl ? "RL-LoRA" : "LoRA"} Training
+              </strong>
+              <div className="row">
+                <span className="tag mono">
+                  {1 + voice.snippets.length} clip{voice.snippets.length ? "s" : ""} ·{" "}
+                  {formatSec(
+                    voice.duration_sec +
+                      voice.snippets.reduce((acc, s) => acc + s.duration_sec, 0),
+                  )}
+                </span>
+                <span className="tag mono">Cap: {limits.max_lora_steps} steps</span>
+              </div>
             </div>
 
             {overTrainCap && (
-              <div className="banner banner-warning">
+              <div className="banner banner-info">
                 <span>
-                  Clip is <strong className="mono">{formatSec(voice.duration_sec)}</strong> (training max{" "}
-                  <strong className="mono">{limits.max_snippet_sec}s</strong>). Click{" "}
-                  <strong>Auto-Prepare</strong> above first so training stays within safe memory bounds.
+                  Clip is <strong className="mono">{formatSec(voice.duration_sec)}</strong> (&gt;{" "}
+                  <strong className="mono">{limits.max_snippet_sec}s</strong>). Clicking{" "}
+                  <strong>Auto-Prepare</strong> or <strong>Queue RL-LoRA Training</strong> automatically
+                  splits it into sentence clips and adds them below.
                 </span>
               </div>
             )}
+
+            <div className="card-subtle stack" style={{ gap: "10px" }}>
+              <div className="row-between">
+                <span style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}>
+                  Clips &le; {limits.max_snippet_sec}s stay intact; longer uploads auto-split &amp; append.
+                </span>
+                <input
+                  ref={snippetFileRef}
+                  type="file"
+                  accept=".wav,.mp3,.m4a,.aac,.flac,.ogg,.caf,audio/*"
+                  style={{ display: "none" }}
+                  onChange={(e) => void handleAddExtraAudio(e.target.files?.[0] ?? null)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={uploadingClips}
+                  onClick={() => snippetFileRef.current?.click()}
+                >
+                  {uploadingClips ? "Splitting & Adding..." : "+ Add Audio Clip"}
+                </button>
+              </div>
+
+              {voice.snippets.length > 0 && (
+                <div className="stack" style={{ gap: "6px", maxHeight: "160px", overflowY: "auto" }}>
+                  {voice.snippets.map((snip) => (
+                    <div
+                      key={snip.id}
+                      className="row-between"
+                      style={{
+                        fontSize: "12.5px",
+                        padding: "6px 10px",
+                        borderRadius: "8px",
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="row" style={{ gap: "6px" }}>
+                          <strong>{snip.label}</strong>
+                          <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                            {formatSec(snip.duration_sec)}
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            color: "var(--text-secondary)",
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          "{snip.text}"
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => void handleDeleteSnippet(snip.id)}
+                        aria-label={`Remove ${snip.label}`}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             {voice.lora_adapter && (
               <div className="card-subtle stack" style={{ gap: "10px" }}>
                 <div className="row-between">
                   <div className="row">
-                    <strong style={{ fontSize: "13px" }}>Trained Adapter</strong>
+                    <strong style={{ fontSize: "13px" }}>
+                      {voice.lora_adapter.use_rl !== false ? "RL-LoRA Adapter" : "Trained Adapter"}
+                    </strong>
+                    <span className="tag mono">
+                      {voice.lora_adapter.snippet_count} clip{voice.lora_adapter.snippet_count !== 1 ? "s" : ""}
+                    </span>
                     <span className="tag mono">Loss {voice.lora_adapter.best_loss.toFixed(4)}</span>
+                    {typeof voice.lora_adapter.mean_reward === "number" && (
+                      <span className="tag tag-success mono">
+                        Reward {voice.lora_adapter.mean_reward.toFixed(2)}
+                      </span>
+                    )}
                     <span className="tag mono">{voice.lora_adapter.size_kb.toFixed(0)} KB</span>
                   </div>
                   <label className="row" style={{ fontSize: "12.5px", cursor: "pointer" }}>
@@ -426,11 +548,21 @@ export function VoiceEnhancerDrawer({
             <details className="disclosure">
               <summary>
                 <span>
-                  Training Configuration · Hardware Defaults (Rank {loraRank} · {loraSteps} steps)
+                  Training Configuration · {useRl ? "RL Advantage Flow" : "Standard Flow"} (Rank {loraRank} ·{" "}
+                  {loraSteps} steps)
                 </span>
                 <span className="mono" style={{ fontSize: "11.5px" }}>Adjust</span>
               </summary>
               <div className="disclosure-body">
+                <label className="row" style={{ fontSize: "13px", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={useRl}
+                    onChange={(e) => setUseRl(e.target.checked)}
+                  />
+                  Reinforcement Learning Advantage Flow + UCB Multi-Clip Bandit + KL Trust Region
+                </label>
+
                 <div className="grid-2">
                   <div className="field">
                     <label>Adapter Rank</label>
@@ -487,19 +619,19 @@ export function VoiceEnhancerDrawer({
             ) : (
               <div className="row-between">
                 <span className="field-hint">
-                  Runs in background queue on your local accelerator.
+                  Trains across primary + all split clips on your local accelerator.
                 </span>
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={trainingSubmitting || isBusy || overTrainCap}
+                  disabled={trainingSubmitting || isBusy}
                   onClick={() => void handleQueueTraining()}
                 >
                   {trainingSubmitting
                     ? "Queueing..."
                     : voice.lora_adapter
-                      ? "Queue Retrain"
-                      : "Queue LoRA Training"}
+                      ? "Queue RL Retrain"
+                      : "Queue RL-LoRA Training"}
                 </button>
               </div>
             )}

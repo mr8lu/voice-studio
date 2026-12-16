@@ -21,18 +21,22 @@ from pydantic import BaseModel, Field
 from .audio_utils import (
     SUPPORTED_UPLOAD_EXTENSIONS,
     compute_waveform_peaks,
+    convert_to_wav,
     inspect_audio,
     stitch_wav_files,
 )
 from .engine import (
-    IDEAL_MAX_REF_SEC,
     PROJECT_ROOT,
     EditRegion,
     VoiceEngine,
     validate_reference_duration,
 )
 from .hardware_limits import HardwareLimits, get_hardware_limits
-from .speech_native import get_speech_status, transcribe_audio_native
+from .speech_native import (
+    get_speech_status,
+    partition_speech_clips,
+    transcribe_audio_native,
+)
 from .store import RECORDING_PROMPTS, StudioStore
 
 logger = logging.getLogger(__name__)
@@ -89,6 +93,11 @@ class TrainLoRARequest(BaseModel):
     learning_rate: float = Field(default=1.5e-4, ge=1e-6, le=5e-3)
     include_primary: bool = True
     snippet_ids: list[str] | None = None
+    use_rl: bool = True
+    kl_beta: float = Field(default=0.04, ge=0.0, le=0.5)
+    auto_split_long: bool = False
+    auto_scale_steps: bool = True
+    locale: str = Field(default="en-US", min_length=2, max_length=24)
 
 
 class UpdateLoRARequest(BaseModel):
@@ -369,7 +378,10 @@ def create_app(
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
         auto_transcribed = False
         auto_cropped = False
+        added_snippets: list[dict[str, Any]] = []
         stt_result: dict[str, Any] | None = None
+        hw = get_hw_limits()
+        sub_limit_sec = hw.max_snippet_sec
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_in = Path(tmp_dir) / f"upload{suffix}"
@@ -409,42 +421,53 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-            if auto_crop and float(voice["duration_sec"]) > IDEAL_MAX_REF_SEC:
-                rec_crop = (stt_result or {}).get("recommended_crop")
-                crop_start = float(rec_crop["start_sec"]) if rec_crop else 0.0
-                crop_end = float(rec_crop["end_sec"]) if rec_crop else min(11.0, float(voice["duration_sec"]))
-                crop_text = str(rec_crop.get("text", "")).strip() if rec_crop else ""
+            # Sub-limit audio (<= sub_limit_sec) is kept 100% as-is; over-limit audio splits into primary + snippets
+            voice_dur = float(voice["duration_sec"])
+            if auto_crop and voice_dur > sub_limit_sec:
+                raw_splits = (stt_result or {}).get("recommended_splits") or partition_speech_clips(
+                    (stt_result or {}).get("segments") or [],
+                    voice_dur,
+                    sub_limit_sec=sub_limit_sec,
+                    full_text=str((stt_result or {}).get("text") or resolved_text),
+                )
                 try:
-                    voice = studio_store.enhance_voice_audio(
-                        voice["id"],
-                        start_sec=crop_start,
-                        end_sec=crop_end,
-                        highpass_hz=80.0,
-                        denoise_strength=0.35,
-                        trim_silence=True,
-                        target_rms=0.09,
-                        from_original=False,
-                        new_ref_text=crop_text or None,
-                    )
-                    if not crop_text:
-                        try:
-                            re_stt = run_transcribe(studio_store.get_voice_audio_path(voice["id"]), locale=locale)
-                            re_text = str(re_stt.get("text", "")).strip()
-                            if re_text:
-                                voice = studio_store.update_voice(voice["id"], ref_text=re_text)
-                                auto_transcribed = True
-                        except (RuntimeError, ValueError, OSError, KeyError) as exc:
-                            logger.warning("Post-crop auto-transcribe failed: %s", exc)
-                    else:
+                    if raw_splits:
+                        voice, added_snippets = studio_store.split_voice_into_clips(
+                            voice["id"],
+                            raw_splits,
+                            apply_dsp=True,
+                            max_duration_sec=sub_limit_sec,
+                        )
+                        auto_cropped = True
                         auto_transcribed = True
-                    auto_cropped = True
+                    else:
+                        rec_crop = (stt_result or {}).get("recommended_crop")
+                        crop_start = float(rec_crop["start_sec"]) if rec_crop else 0.0
+                        crop_end = float(rec_crop["end_sec"]) if rec_crop else min(11.0, voice_dur)
+                        crop_text = str(rec_crop.get("text", "")).strip() if rec_crop else ""
+                        voice = studio_store.enhance_voice_audio(
+                            voice["id"],
+                            start_sec=crop_start,
+                            end_sec=crop_end,
+                            highpass_hz=80.0,
+                            denoise_strength=0.35,
+                            trim_silence=True,
+                            target_rms=0.09,
+                            from_original=False,
+                            new_ref_text=crop_text or None,
+                        )
+                        auto_cropped = True
+                        if crop_text:
+                            auto_transcribed = True
                 except ValueError as exc:
-                    logger.warning("Auto-crop skipped during voice import: %s", exc)
+                    logger.warning("Auto-split skipped during voice import: %s", exc)
 
         return {
             "voice": voice,
             "auto_transcribed": auto_transcribed,
             "auto_cropped": auto_cropped,
+            "auto_split_count": len(added_snippets) + (1 if auto_cropped else 0),
+            "added_snippets": added_snippets,
         }
 
     @app.patch("/api/voices/{voice_id}")
@@ -643,72 +666,75 @@ def create_app(
         voice_id: str,
         payload: VoiceAutoPrepareRequest | None = None,
     ) -> dict[str, Any]:
-        """Auto-transcribe and (if > 12s) crop to the cleanest complete-sentence 8-12s window."""
+        """Auto-transcribe and split over-limit recordings into primary + snippets (keeping sub-limit clips as-is)."""
         req = payload or VoiceAutoPrepareRequest()
+        hw = get_hw_limits()
+        sub_limit_sec = hw.max_snippet_sec
         try:
             voice = studio_store.get_voice(voice_id)
             if not voice:
                 raise HTTPException(status_code=404, detail=f"Voice not found: {voice_id}")
-            path = studio_store.get_voice_audio_path(voice_id)
+            full_path = studio_store.get_voice_full_source_path(voice_id)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         try:
-            result = run_transcribe(path, locale=req.locale)
+            result = run_transcribe(full_path, locale=req.locale)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-        actual_dur = float(result.get("duration_sec") or voice["duration_sec"])
-        rec_crop = result.get("recommended_crop")
+        actual_dur = float(result.get("duration_sec") or inspect_audio(full_path)[0])
         cropped = False
+        added_snippets: list[dict[str, Any]] = []
 
-        if actual_dur > IDEAL_MAX_REF_SEC:
-            crop_start = float(rec_crop["start_sec"]) if rec_crop else 0.0
-            crop_end = float(rec_crop["end_sec"]) if rec_crop else min(11.0, actual_dur)
-            crop_text = str((rec_crop or {}).get("text", "")).strip()
-
-            voice = studio_store.enhance_voice_audio(
-                voice_id,
-                start_sec=crop_start,
-                end_sec=crop_end,
-                highpass_hz=80.0 if req.apply_dsp else 0.0,
-                denoise_strength=0.35 if req.apply_dsp else 0.0,
-                trim_silence=req.apply_dsp,
-                target_rms=0.09,
-                from_original=False,
-                new_ref_text=crop_text or None,
+        if actual_dur > sub_limit_sec:
+            splits = result.get("recommended_splits") or partition_speech_clips(
+                result.get("segments") or [],
+                actual_dur,
+                sub_limit_sec=sub_limit_sec,
+                full_text=str(result.get("text", "")),
             )
-            cropped = True
-
-            if not crop_text:
-                re_path = studio_store.get_voice_audio_path(voice_id)
-                re_stt = run_transcribe(re_path, locale=req.locale)
-                re_text = str(re_stt.get("text", "")).strip()
-                if re_text:
-                    voice = studio_store.update_voice(voice_id, ref_text=re_text)
-        else:
-            detected_text = str(result.get("text", "")).strip()
-            if req.apply_dsp:
+            if splits:
+                voice, added_snippets = studio_store.split_voice_into_clips(
+                    voice_id,
+                    splits,
+                    apply_dsp=req.apply_dsp,
+                    max_duration_sec=sub_limit_sec,
+                )
+                cropped = True
+            else:
+                rec_crop = result.get("recommended_crop")
+                crop_start = float(rec_crop["start_sec"]) if rec_crop else 0.0
+                crop_end = float(rec_crop["end_sec"]) if rec_crop else min(11.0, actual_dur)
+                crop_text = str((rec_crop or {}).get("text", "")).strip()
                 voice = studio_store.enhance_voice_audio(
                     voice_id,
-                    highpass_hz=80.0,
-                    denoise_strength=0.35,
-                    trim_silence=True,
+                    start_sec=crop_start,
+                    end_sec=crop_end,
+                    highpass_hz=80.0 if req.apply_dsp else 0.0,
+                    denoise_strength=0.35 if req.apply_dsp else 0.0,
+                    trim_silence=req.apply_dsp,
                     target_rms=0.09,
-                    from_original=False,
-                    new_ref_text=detected_text or None,
+                    from_original=True,
+                    new_ref_text=crop_text or None,
                 )
-            elif detected_text:
+                cropped = True
+        else:
+            # Sub-limit recording: keep audio duration as-is, only sync transcript if detected
+            detected_text = str(result.get("text", "")).strip()
+            if detected_text and voice_id != "builtin_default":
                 voice = studio_store.update_voice(voice_id, ref_text=detected_text)
 
         return {
             "voice": voice,
             "transcription": result,
             "cropped": cropped,
+            "split_count": (len(added_snippets) + 1) if cropped else 1,
+            "added_snippets": added_snippets,
         }
 
     @app.post("/api/voices/{voice_id}/enhance-audio")
@@ -761,6 +787,7 @@ def create_app(
         text: Annotated[str, Form()] = "",
         label: Annotated[str, Form()] = "",
         locale: Annotated[str, Form()] = "en-US",
+        auto_split: Annotated[bool, Form()] = False,
     ) -> dict[str, Any]:
         suffix = Path(audio.filename or "snippet.wav").suffix.lower() or ".wav"
         if suffix not in SUPPORTED_UPLOAD_EXTENSIONS:
@@ -775,9 +802,51 @@ def create_app(
         if len(raw_bytes) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="Audio file exceeds the 50 MB limit.")
 
+        hw = get_hw_limits()
+        sub_limit_sec = hw.max_snippet_sec
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_in = Path(tmp_dir) / f"snippet{suffix}"
             tmp_in.write_bytes(raw_bytes)
+
+            if auto_split:
+                norm_check = Path(tmp_dir) / "probe.wav"
+                probe_dur, _sr, _ch = convert_to_wav(tmp_in, norm_check, target_sr=24000)
+                if probe_dur > sub_limit_sec:
+                    try:
+                        stt = run_transcribe(norm_check, locale=locale)
+                    except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Could not auto-transcribe over-limit snippet for splitting: {exc}",
+                        ) from exc
+                    splits = stt.get("recommended_splits") or partition_speech_clips(
+                        stt.get("segments") or [],
+                        probe_dur,
+                        sub_limit_sec=sub_limit_sec,
+                        full_text=text.strip() or str(stt.get("text", "")),
+                    )
+                    try:
+                        added = studio_store.add_voice_snippets_from_slices(
+                            voice_id,
+                            source_audio_path=norm_check,
+                            clips=splits,
+                            label_prefix=label,
+                            source_format=suffix,
+                            max_duration_sec=sub_limit_sec,
+                        )
+                    except KeyError as exc:
+                        raise HTTPException(status_code=404, detail=str(exc)) from exc
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    return {
+                        "snippet": added[0],
+                        "snippets_added": added,
+                        "split_count": len(added),
+                        "voice": studio_store.get_voice(voice_id),
+                        "auto_transcribed": True,
+                    }
+
             resolved_text = text.strip()
             auto_transcribed = False
             if not resolved_text:
@@ -796,20 +865,25 @@ def create_app(
                         detail="No speech detected in snippet. Please enter the spoken transcript manually.",
                     )
             try:
-                hw = get_hw_limits()
                 snippet = studio_store.add_voice_snippet(
                     voice_id,
                     source_audio_path=tmp_in,
                     text=resolved_text,
                     label=label,
                     source_format=suffix,
-                    max_duration_sec=hw.max_snippet_sec,
+                    max_duration_sec=sub_limit_sec,
                 )
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"snippet": snippet, "voice": studio_store.get_voice(voice_id), "auto_transcribed": auto_transcribed}
+        return {
+            "snippet": snippet,
+            "snippets_added": [snippet],
+            "split_count": 1,
+            "voice": studio_store.get_voice(voice_id),
+            "auto_transcribed": auto_transcribed,
+        }
 
     @app.get("/api/voices/{voice_id}/snippets/{snippet_id}/audio")
     def get_voice_snippet_audio(voice_id: str, snippet_id: str) -> FileResponse:
@@ -866,11 +940,38 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        max_clip_sec = hw.max_snippet_sec
+        min_clip_sec = StudioStore.MIN_SNIPPET_SEC
+        auto_split_added = 0
+
+        if payload.auto_split_long and voice_id != "builtin_default":
+            try:
+                full_src = studio_store.get_voice_full_source_path(voice_id)
+                full_dur, _sr, _ch = inspect_audio(full_src)
+                cur_dur = float(voice.get("duration_sec") or full_dur)
+                # Auto-split if the current primary clip is over-limit OR the full uncropped backup hasn't been split yet
+                if cur_dur > max_clip_sec or (full_dur > max_clip_sec and not voice.get("snippets")):
+                    stt = run_transcribe(full_src, locale=payload.locale)
+                    splits = stt.get("recommended_splits") or partition_speech_clips(
+                        stt.get("segments") or [],
+                        float(stt.get("duration_sec") or full_dur),
+                        sub_limit_sec=max_clip_sec,
+                        full_text=str(stt.get("text") or voice.get("ref_text") or ""),
+                    )
+                    if splits:
+                        voice, created_snips = studio_store.split_voice_into_clips(
+                            voice_id,
+                            splits,
+                            apply_dsp=True,
+                            max_duration_sec=max_clip_sec,
+                        )
+                        auto_split_added = len(created_snips)
+            except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
+                logger.warning("Auto-split before LoRA training skipped for %s: %s", voice_id, exc)
+
         samples: list[tuple[Path, str]] = []
         too_long: list[str] = []
         too_short: list[str] = []
-        max_clip_sec = hw.max_snippet_sec
-        min_clip_sec = StudioStore.MIN_SNIPPET_SEC
 
         if payload.include_primary:
             try:
@@ -909,7 +1010,7 @@ def create_app(
                 status_code=400,
                 detail=(
                     f"Clips over {max_clip_sec:.1f}s cannot be used for LoRA training: {', '.join(too_long)}. "
-                    "Keep every clip in the 6-12s sweet spot (use 'Clean & Crop' on the primary clip or remove overly long snippets)."
+                    "Keep every clip in the 6-12s sweet spot (use 'Auto-Prepare' to split long audio into multiple clips)."
                 ),
             )
         if too_short:
@@ -918,6 +1019,11 @@ def create_app(
                 detail=f"Clips under {min_clip_sec:.1f}s cannot be used for LoRA training: {', '.join(too_short)}.",
             )
 
+        effective_steps = (
+            min(hw.max_lora_steps, max(payload.steps, len(samples) * 15))
+            if payload.auto_scale_steps and len(samples) > 1
+            else payload.steps
+        )
         lora_filename, lora_out_path = studio_store.allocate_lora_path(voice_id)
 
         def _work(progress_cb: Callable[[str], None]) -> dict[str, Any]:
@@ -926,8 +1032,10 @@ def create_app(
                 lora_out_path,
                 rank=payload.rank,
                 alpha=payload.alpha,
-                steps=payload.steps,
+                steps=effective_steps,
                 learning_rate=payload.learning_rate,
+                use_rl=payload.use_rl,
+                kl_beta=payload.kl_beta,
                 progress_cb=progress_cb,
             )
             meta["filename"] = lora_filename
@@ -940,12 +1048,14 @@ def create_app(
                 "voice_id": voice["id"],
                 "voice_name": voice["name"],
                 "rank": payload.rank,
-                "steps": payload.steps,
+                "steps": effective_steps,
                 "snippet_count": len(samples),
+                "use_rl": payload.use_rl,
+                "auto_split_added": auto_split_added,
             },
             _work,
         )
-        return {"job": job}
+        return {"job": job, "voice": voice, "auto_split_added": auto_split_added}
 
     @app.patch("/api/voices/{voice_id}/lora")
     def update_voice_lora(voice_id: str, payload: UpdateLoRARequest) -> dict[str, Any]:

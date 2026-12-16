@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import uuid
 from datetime import UTC, datetime
@@ -339,6 +340,222 @@ class StudioStore:
         if not path.exists():
             raise FileNotFoundError(f"Original audio backup missing for voice {voice_id}")
         return path
+
+    def get_voice_full_source_path(self, voice_id: str) -> Path:
+        """Return the uncropped original backup path if present, otherwise the current reference path."""
+        voice = self.get_voice(voice_id)
+        if not voice:
+            raise KeyError(f"Voice not found: {voice_id}")
+        orig_name = voice.get("original_audio_filename")
+        if orig_name:
+            orig_path = self._safe_resolve(self.voices_dir, orig_name)
+            if orig_path.exists():
+                return orig_path
+        cur_path = self._safe_resolve(self.voices_dir, voice["audio_filename"])
+        if not cur_path.exists():
+            raise FileNotFoundError(f"Voice audio missing for {voice_id}")
+        return cur_path
+
+    def split_voice_into_clips(
+        self,
+        voice_id: str,
+        clips: list[dict[str, Any]],
+        *,
+        apply_dsp: bool = True,
+        max_duration_sec: float | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Split a long recording into a primary reference clip plus multiple training snippets.
+
+        Backs up the full original recording losslessly first, writes the highest-clarity
+        clip (`is_primary=True`) as the voice's primary reference, and appends all other
+        clips onto `voice['snippets']` (deduplicated by normalized transcript).
+        """
+        _validate_id(voice_id)
+        if not clips:
+            raise ValueError("No clip windows provided for splitting.")
+
+        max_allowed = float(max_duration_sec if max_duration_sec is not None else self.MAX_SNIPPET_SEC)
+
+        with self._lock:
+            state = self._read_state()
+            target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+            if target is None:
+                raise KeyError(f"Voice not found: {voice_id}")
+
+            orig_path = self._ensure_original_backup_locked(target)
+            cur_path = self._safe_resolve(self.voices_dir, target["audio_filename"])
+            src_path = orig_path if orig_path.exists() else cur_path
+
+            primary_clip = next((c for c in clips if c.get("is_primary")), clips[0])
+            p_start = float(primary_clip["start_sec"])
+            p_end = float(primary_clip["end_sec"])
+            p_text = str(primary_clip.get("text", "")).strip()
+
+            tmp_primary = self._safe_resolve(self.voices_dir, f"{voice_id}_split_pri_tmp.wav")
+            try:
+                p_dur, p_sr, _ch = enhance_voice_wav(
+                    src_path,
+                    tmp_primary,
+                    start_sec=p_start,
+                    end_sec=p_end,
+                    highpass_hz=80.0 if apply_dsp else 0.0,
+                    denoise_strength=0.35 if apply_dsp else 0.0,
+                    trim_silence=apply_dsp,
+                    target_rms=0.09,
+                )
+                os.replace(tmp_primary, cur_path)
+            finally:
+                if tmp_primary.exists():
+                    tmp_primary.unlink(missing_ok=True)
+
+            target["duration_sec"] = p_dur
+            target["sample_rate"] = p_sr
+            target["enhanced"] = True
+            if p_text:
+                target["ref_text"] = p_text
+
+            existing_texts = {
+                " ".join(str(s.get("text", "")).lower().split()) for s in target.get("snippets", [])
+            }
+            if target.get("ref_text"):
+                existing_texts.add(" ".join(str(target["ref_text"]).lower().split()))
+
+            created_snippets: list[dict[str, Any]] = []
+            for idx, clip in enumerate(clips, start=1):
+                if clip is primary_clip:
+                    continue
+                c_text = str(clip.get("text", "")).strip()
+                if not c_text:
+                    continue
+                norm_text = " ".join(c_text.lower().split())
+                if norm_text in existing_texts:
+                    continue
+
+                c_start = float(clip["start_sec"])
+                c_end = float(clip["end_sec"])
+                if c_end - c_start < self.MIN_SNIPPET_SEC:
+                    continue
+
+                snippet_id = _new_id("snip")
+                filename = f"{voice_id}_{snippet_id}.wav"
+                dst_path = self._safe_resolve(self.snippets_dir, filename)
+                try:
+                    s_dur, s_sr, _ = enhance_voice_wav(
+                        src_path,
+                        dst_path,
+                        start_sec=c_start,
+                        end_sec=c_end,
+                        highpass_hz=80.0 if apply_dsp else 0.0,
+                        denoise_strength=0.25 if apply_dsp else 0.0,
+                        trim_silence=False,
+                        target_rms=0.09,
+                    )
+                except ValueError:
+                    dst_path.unlink(missing_ok=True)
+                    continue
+
+                if s_dur < self.MIN_SNIPPET_SEC or s_dur > max_allowed:
+                    dst_path.unlink(missing_ok=True)
+                    continue
+
+                snippet = {
+                    "id": snippet_id,
+                    "label": str(clip.get("label") or f"Part {idx}").strip(),
+                    "text": c_text,
+                    "audio_filename": filename,
+                    "duration_sec": s_dur,
+                    "sample_rate": s_sr,
+                    "source_format": ".wav",
+                    "created_at": _utc_now(),
+                }
+                target["snippets"].append(snippet)
+                created_snippets.append(snippet)
+                existing_texts.add(norm_text)
+
+            target["updated_at"] = _utc_now()
+            self._write_state(state)
+            return target, created_snippets
+
+    def add_voice_snippets_from_slices(
+        self,
+        voice_id: str,
+        *,
+        source_audio_path: str | Path,
+        clips: list[dict[str, Any]],
+        label_prefix: str = "",
+        source_format: str = ".wav",
+        max_duration_sec: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Slice an external over-limit audio file into multiple voice snippets and append all to the voice."""
+        _validate_id(voice_id)
+        if not clips:
+            raise ValueError("No valid speech clips could be extracted from the uploaded audio.")
+        max_allowed = float(max_duration_sec if max_duration_sec is not None else self.MAX_SNIPPET_SEC)
+
+        with tempfile.TemporaryDirectory(prefix="voice_snip_split_") as tmp_dir:
+            norm_wav = Path(tmp_dir) / "source.wav"
+            convert_to_wav(source_audio_path, norm_wav, target_sr=24000)
+
+            with self._lock:
+                state = self._read_state()
+                target = next((v for v in state["voices"] if v["id"] == voice_id), None)
+                if target is None:
+                    raise KeyError(f"Voice not found: {voice_id}")
+
+                created: list[dict[str, Any]] = []
+                prefix = label_prefix.strip()
+                for idx, clip in enumerate(clips, start=1):
+                    c_text = str(clip.get("text", "")).strip()
+                    if not c_text:
+                        continue
+                    c_start = float(clip["start_sec"])
+                    c_end = float(clip["end_sec"])
+                    if c_end - c_start < self.MIN_SNIPPET_SEC:
+                        continue
+
+                    snippet_id = _new_id("snip")
+                    filename = f"{voice_id}_{snippet_id}.wav"
+                    dst_path = self._safe_resolve(self.snippets_dir, filename)
+                    try:
+                        s_dur, s_sr, _ = enhance_voice_wav(
+                            norm_wav,
+                            dst_path,
+                            start_sec=c_start,
+                            end_sec=c_end,
+                            highpass_hz=80.0,
+                            denoise_strength=0.25,
+                            trim_silence=False,
+                            target_rms=0.09,
+                        )
+                    except ValueError:
+                        dst_path.unlink(missing_ok=True)
+                        continue
+
+                    if s_dur < self.MIN_SNIPPET_SEC or s_dur > max_allowed:
+                        dst_path.unlink(missing_ok=True)
+                        continue
+
+                    base_label = str(clip.get("label") or f"Part {idx}").strip()
+                    full_label = f"{prefix} · {base_label}" if prefix else base_label
+                    snippet = {
+                        "id": snippet_id,
+                        "label": full_label,
+                        "text": c_text,
+                        "audio_filename": filename,
+                        "duration_sec": s_dur,
+                        "sample_rate": s_sr,
+                        "source_format": source_format.lower(),
+                        "created_at": _utc_now(),
+                    }
+                    target["snippets"].append(snippet)
+                    created.append(snippet)
+
+                if not created:
+                    raise ValueError("Could not extract any clips within the safe duration bounds.")
+
+                target["updated_at"] = _utc_now()
+                self._write_state(state)
+                return created
 
     def enhance_voice_audio(
         self,

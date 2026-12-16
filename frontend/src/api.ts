@@ -39,7 +39,13 @@ export const api = {
 
   listVoices: () => request<{ voices: VoiceProfile[] }>("/api/voices"),
   createVoice: (formData: FormData) =>
-    request<{ voice: VoiceProfile; auto_transcribed?: boolean; auto_cropped?: boolean }>("/api/voices", {
+    request<{
+      voice: VoiceProfile;
+      auto_transcribed?: boolean;
+      auto_cropped?: boolean;
+      auto_split_count?: number;
+      added_snippets?: VoiceSnippet[];
+    }>("/api/voices", {
       method: "POST",
       body: formData,
     }),
@@ -85,7 +91,13 @@ export const api = {
       },
     ),
   autoPrepareVoice: (voiceId: string, payload?: { locale?: string; apply_dsp?: boolean }) =>
-    request<{ voice: VoiceProfile; transcription: TranscriptionResult; cropped: boolean }>(
+    request<{
+      voice: VoiceProfile;
+      transcription: TranscriptionResult;
+      cropped: boolean;
+      split_count?: number;
+      added_snippets?: VoiceSnippet[];
+    }>(
       `/api/voices/${encodeURIComponent(voiceId)}/auto-prepare`,
       {
         method: "POST",
@@ -123,7 +135,12 @@ export const api = {
     }),
 
   addVoiceSnippet: (voiceId: string, formData: FormData) =>
-    request<{ snippet: VoiceSnippet; voice: VoiceProfile }>(
+    request<{
+      snippet: VoiceSnippet;
+      snippets_added?: VoiceSnippet[];
+      split_count?: number;
+      voice: VoiceProfile;
+    }>(
       `/api/voices/${encodeURIComponent(voiceId)}/snippets`,
       { method: "POST", body: formData },
     ),
@@ -157,13 +174,20 @@ export const api = {
       learning_rate?: number;
       include_primary?: boolean;
       snippet_ids?: string[] | null;
+      use_rl?: boolean;
+      kl_beta?: number;
+      auto_split_long?: boolean;
+      auto_scale_steps?: boolean;
     },
   ) =>
-    request<{ job: StudioJob }>(`/api/voices/${encodeURIComponent(voiceId)}/train-lora`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }),
+    request<{ job: StudioJob; voice?: VoiceProfile; auto_split_added?: number }>(
+      `/api/voices/${encodeURIComponent(voiceId)}/train-lora`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
   updateVoiceLora: (
     voiceId: string,
     payload: { enabled?: boolean; scale?: number },

@@ -253,6 +253,8 @@ class VoiceEngine:
         alpha: float = 16.0,
         steps: int = 80,
         learning_rate: float = 1.5e-4,
+        use_rl: bool = True,
+        kl_beta: float = 0.04,
         progress_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Train a compact LoRA adapter for a single voice using its collected reference snippets."""
@@ -267,11 +269,15 @@ class VoiceEngine:
                     self._active_lora_path = None
                     self._active_lora_mtime = None
 
+                mode_label = "RL-LoRA" if use_rl else "LoRA"
                 if progress_cb:
-                    progress_cb(f"Training LoRA adapter (rank {rank}, {steps} steps)...")
+                    progress_cb(
+                        f"Training {mode_label} adapter ({len(samples)} clip{'s' if len(samples) != 1 else ''}, "
+                        f"rank {rank}, {steps} steps)..."
+                    )
 
                 def _step_cb(step: int, total: int, loss_val: float) -> None:
-                    msg = f"LoRA training step {step}/{total} (loss {loss_val:.4f})..."
+                    msg = f"{mode_label} step {step}/{total} (flow loss {loss_val:.4f})..."
                     logger.info(msg)
                     if progress_cb:
                         progress_cb(msg)
@@ -285,6 +291,8 @@ class VoiceEngine:
                     steps=steps,
                     learning_rate=learning_rate,
                     target_sr=int(tts.target_sample_rate),
+                    use_rl=use_rl,
+                    kl_beta=kl_beta,
                     progress_cb=_step_cb,
                 )
                 self._last_used_at = time.monotonic()

@@ -72,6 +72,15 @@ export interface RecommendedCrop {
   reason: string;
 }
 
+export interface RecommendedSplitClip {
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  text: string;
+  label: string;
+  is_primary: boolean;
+}
+
 export interface TranscriptionResult {
   text: string;
   locale: string;
@@ -79,6 +88,7 @@ export interface TranscriptionResult {
   segments: WordSegment[];
   engine: string;
   recommended_crop: RecommendedCrop | null;
+  recommended_splits?: RecommendedSplitClip[];
 }
 
 export interface RecordingPrompt {
@@ -105,6 +115,12 @@ export interface LoraAdapterMeta {
   alpha: number;
   steps: number;
   learning_rate: number;
+  training_mode?: string;
+  use_rl?: boolean;
+  kl_beta?: number;
+  mean_reward?: number;
+  ref_improvement_pct?: number;
+  avg_clip_quality?: number;
   adapter_count: number;
   trainable_params: number;
   snippet_count: number;

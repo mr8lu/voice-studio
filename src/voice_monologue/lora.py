@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import random
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from voice_monologue.audio_utils import _resample_linear
@@ -200,15 +202,45 @@ MIN_LORA_CLIP_SEC = 1.0
 MAX_LORA_CLIP_SEC = 12.5
 
 
+def compute_clip_quality_reward(wave_np: np.ndarray, sr: int, raw_text: str) -> float:
+    """Score a training clip's acoustic SNR, dynamic headroom, and prosodic speaking rate in [0.55, 1.35]."""
+    dur = len(wave_np) / max(sr, 1)
+    if dur <= 0.1 or len(wave_np) < 64:
+        return 0.6
+
+    frame_len = max(64, round(0.025 * sr))
+    n_frames = len(wave_np) // frame_len
+    if n_frames >= 4:
+        frames = wave_np[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(frames**2, axis=1) + 1e-10)
+        p90 = float(np.percentile(frame_rms, 90))
+        p15 = float(np.percentile(frame_rms, 15))
+        snr_ratio = p90 / max(p15, 1e-4)
+        snr_bonus = min(0.22, math.log10(max(1.0, snr_ratio)) * 0.14)
+    else:
+        snr_bonus = 0.05
+
+    clip_frac = float(np.mean(np.abs(wave_np) > 0.94))
+    clip_penalty = min(0.25, clip_frac * 12.0)
+
+    chars_per_sec = len(raw_text.strip()) / max(dur, 0.5)
+    # Natural English conversational cadence clusters near 11-18 chars/sec
+    pace_penalty = min(0.20, abs(chars_per_sec - 14.5) * 0.015)
+    dur_bonus = 0.10 if 5.0 <= dur <= 11.5 else 0.0
+
+    reward = 1.0 + snr_bonus + dur_bonus - clip_penalty - pace_penalty
+    return round(float(max(0.55, min(1.35, reward))), 4)
+
+
 def _load_training_samples(
     samples: list[tuple[Path, str]],
     target_sr: int = 24000,
     max_clip_sec: float = MAX_LORA_CLIP_SEC,
-) -> tuple[list[tuple[torch.Tensor, str, float]], float]:
-    """Load and validate (audio_tensor, pinyin_text, duration_sec) tuples for LoRA training."""
+) -> tuple[list[tuple[torch.Tensor, str, float, float]], float]:
+    """Load and validate (audio_tensor, pinyin_text, duration_sec, quality_reward) tuples for training."""
     from f5_tts.model.utils import convert_char_to_pinyin
 
-    prepared: list[tuple[torch.Tensor, str, float]] = []
+    prepared: list[tuple[torch.Tensor, str, float, float]] = []
     total_sec = 0.0
 
     for audio_path, raw_text in samples:
@@ -232,16 +264,131 @@ def _load_training_samples(
                 f"LoRA training requires clips <= {max_clip_sec:.1f}s (ideal: 6-12s) for accurate alignment - "
                 "crop it in 'Clean & Crop' or split into shorter 6-12s snippets."
             )
+        quality_reward = compute_clip_quality_reward(data, target_sr, clean_text)
         rms = float(np.sqrt(np.mean(data**2)))
         if rms > 1e-6:
             data = np.clip(data * min(0.1 / rms, 5.0), -0.95, 0.95)
         total_sec += dur
         pinyin_text = convert_char_to_pinyin([clean_text])[0]
-        prepared.append((torch.from_numpy(data.astype(np.float32)), pinyin_text, dur))
+        prepared.append((torch.from_numpy(data.astype(np.float32)), pinyin_text, dur, quality_reward))
 
     if not prepared:
         raise ValueError("No valid audio/transcript snippets found for LoRA training.")
     return prepared, round(total_sec, 2)
+
+
+def _paired_rl_flow_step(
+    cfm_model: nn.Module,
+    transformer: nn.Module,
+    wave_batch: torch.Tensor,
+    text_item: list[str] | str,
+    *,
+    clip_reward: float,
+    kl_beta: float,
+) -> tuple[torch.Tensor, float, float, float]:
+    """Compute paired reference-vs-policy flow matching objective with cosine reward and KL trust-region.
+
+    Returns `(total_loss, raw_policy_mse, step_reward, ref_mse)`.
+    """
+    text_list = [text_item] if isinstance(text_item, str) else list(text_item)
+
+    if hasattr(cfm_model, "mel_spec") and hasattr(cfm_model, "frac_lengths_mask"):
+        from f5_tts.model.utils import (
+            lens_to_mask,
+            list_str_to_idx,
+            list_str_to_tensor,
+            mask_from_frac_lengths,
+        )
+
+        with torch.no_grad():
+            mel = cfm_model.mel_spec(wave_batch).permute(0, 2, 1)
+        batch, seq_len = mel.shape[:2]
+        dtype = mel.dtype
+        device = mel.device
+
+        vocab_map = getattr(cfm_model, "vocab_char_map", None)
+        if vocab_map is not None:
+            text_tensor = list_str_to_idx(text_list, vocab_map).to(device)
+        else:
+            text_tensor = list_str_to_tensor(text_list).to(device)
+
+        lens = torch.full((batch,), seq_len, device=device)
+        mask = lens_to_mask(lens, length=seq_len)
+        frac_lengths = torch.zeros((batch,), device=device).float().uniform_(*cfm_model.frac_lengths_mask)
+        rand_span_mask = mask_from_frac_lengths(lens, frac_lengths) & mask
+
+        x1 = mel
+        x0 = torch.randn_like(x1)
+        time_t = torch.rand((batch,), dtype=dtype, device=device)
+        t_exp = time_t.unsqueeze(-1).unsqueeze(-1)
+        phi = (1.0 - t_exp) * x0 + t_exp * x1
+        flow = x1 - x0
+        cond = torch.where(rand_span_mask[..., None], torch.zeros_like(x1), x1)
+
+        audio_drop_prob = float(getattr(cfm_model, "audio_drop_prob", 0.3))
+        cond_drop_prob = float(getattr(cfm_model, "cond_drop_prob", 0.2))
+        drop_audio_cond = random.random() < audio_drop_prob
+        if random.random() < cond_drop_prob:
+            drop_audio_cond = True
+            drop_text = True
+        else:
+            drop_text = False
+
+        # Frozen base reference policy evaluation (pi_ref) on identical flow noise & span mask
+        with torch.no_grad():
+            set_lora_scale(transformer, 0.0)
+            pred_ref = transformer(
+                x=phi,
+                cond=cond,
+                text=text_tensor,
+                time=time_t,
+                drop_audio_cond=drop_audio_cond,
+                drop_text=drop_text,
+                mask=mask,
+            )
+            target_span = flow[rand_span_mask]
+            ref_span = pred_ref[rand_span_mask]
+            ref_mse_val = float(F.mse_loss(ref_span, target_span).detach().cpu().item())
+
+        # Active adapted policy evaluation (pi_theta)
+        set_lora_scale(transformer, 1.0)
+        pred_pol = transformer(
+            x=phi,
+            cond=cond,
+            text=text_tensor,
+            time=time_t,
+            drop_audio_cond=drop_audio_cond,
+            drop_text=drop_text,
+            mask=mask,
+        )
+        pol_span = pred_pol[rand_span_mask]
+        pol_mse = F.mse_loss(pol_span, target_span)
+        cos_align = F.cosine_similarity(pol_span, target_span, dim=-1).mean()
+        kl_penalty = F.mse_loss(pol_span, ref_span.detach())
+
+        pol_mse_val = float(pol_mse.detach().cpu().item())
+        rel_gap = max(-1.5, min(1.5, (pol_mse_val - ref_mse_val) / (ref_mse_val + 0.05)))
+        adv_weight = max(0.35, min(2.2, clip_reward * (1.0 + 0.45 * math.tanh(rel_gap))))
+
+        rel_gain = max(-1.0, min(1.0, (ref_mse_val - pol_mse_val) / (ref_mse_val + 1e-4)))
+        cos_val = float(cos_align.detach().cpu().item())
+        step_reward = clip_reward * (rel_gain + 0.5 * cos_val)
+
+        total_loss = adv_weight * pol_mse + 0.08 * (1.0 - cos_align) + kl_beta * kl_penalty
+        return total_loss, pol_mse_val, step_reward, ref_mse_val
+
+    # Fallback path for synthetic/mock nn.Module test harnesses without CFM mel_spec internals
+    with torch.no_grad():
+        set_lora_scale(transformer, 0.0)
+        ref_loss, _, _ = cfm_model(inp=wave_batch, text=text_list)
+        ref_mse_val = float(ref_loss.detach().cpu().item())
+
+    set_lora_scale(transformer, 1.0)
+    pol_loss, _, _ = cfm_model(inp=wave_batch, text=text_list)
+    pol_mse_val = float(pol_loss.detach().cpu().item())
+    rel_gain = max(-1.0, min(1.0, (ref_mse_val - pol_mse_val) / (ref_mse_val + 1e-4)))
+    adv_weight = max(0.35, min(2.2, clip_reward * (1.0 - 0.35 * rel_gain)))
+    return adv_weight * pol_loss, pol_mse_val, clip_reward * (0.5 + rel_gain), ref_mse_val
 
 
 def train_voice_lora(
@@ -254,9 +401,11 @@ def train_voice_lora(
     steps: int = 80,
     learning_rate: float = 1.5e-4,
     target_sr: int = 24000,
+    use_rl: bool = True,
+    kl_beta: float = 0.04,
     progress_cb: Callable[[int, int, float], None] | None = None,
 ) -> dict[str, Any]:
-    """Fine-tune lightweight LoRA attention adapters on a user's voice snippets using F5-TTS CFM loss."""
+    """Fine-tune lightweight LoRA attention adapters on a voice's clips using Flow-RL or supervised CFM."""
     prepared, total_audio_sec = _load_training_samples(samples, target_sr=target_sr)
 
     device = next(cfm_model.parameters()).device
@@ -291,14 +440,31 @@ def train_voice_lora(
 
     cfm_model.train()
     rng = np.random.default_rng(42)
+    n_clips = len(prepared)
+    clip_priors = np.array([item[3] for item in prepared], dtype=np.float64)
+    visit_counts = np.zeros(n_clips, dtype=np.float64)
+    gap_ema = np.full(n_clips, 0.25, dtype=np.float64)
+
     best_loss = float("inf")
     last_loss = 0.0
+    rewards_history: list[float] = []
+    ref_losses: list[float] = []
+    pol_losses: list[float] = []
     t0 = time.monotonic()
 
     try:
         for step in range(1, steps + 1):
-            idx = int(rng.integers(0, len(prepared)))
-            wave_1d, text_item, _ = prepared[idx]
+            if use_rl and n_clips > 1:
+                # UCB + quality-prioritized multi-armed bandit across split clips
+                ucb_bonus = 0.18 * np.sqrt(math.log(step + 1.0) / (visit_counts + 1.0))
+                scores = clip_priors * (np.maximum(0.02, gap_ema) + ucb_bonus)
+                probs = scores / np.sum(scores)
+                idx = int(rng.choice(n_clips, p=probs))
+            else:
+                idx = int(rng.integers(0, n_clips))
+
+            wave_1d, text_item, _dur, clip_reward = prepared[idx]
+            visit_counts[idx] += 1.0
 
             # Add subtle random start jitter (+/- 40ms) on longer clips for better small-snippet generalization
             if len(wave_1d) > int(1.5 * target_sr):
@@ -310,7 +476,22 @@ def train_voice_lora(
             wave_batch = wave_1d.unsqueeze(0).to(device=device, dtype=torch.float32)
 
             optimizer.zero_grad(set_to_none=True)
-            loss, _, _ = cfm_model(inp=wave_batch, text=[text_item])
+            if use_rl:
+                loss, raw_mse, step_reward, ref_mse = _paired_rl_flow_step(
+                    cfm_model,
+                    transformer,
+                    wave_batch,
+                    text_item,
+                    clip_reward=clip_reward,
+                    kl_beta=kl_beta,
+                )
+            else:
+                set_lora_scale(transformer, 1.0)
+                loss, _, _ = cfm_model(inp=wave_batch, text=[text_item])
+                raw_mse = float(loss.detach().cpu().item())
+                step_reward = clip_reward
+                ref_mse = raw_mse
+
             if not torch.isfinite(loss):
                 continue
 
@@ -319,8 +500,15 @@ def train_voice_lora(
             optimizer.step()
             scheduler.step()
 
-            last_loss = float(loss.detach().cpu().item())
+            last_loss = raw_mse
             best_loss = min(best_loss, last_loss)
+            rewards_history.append(step_reward)
+            ref_losses.append(ref_mse)
+            pol_losses.append(raw_mse)
+
+            if use_rl:
+                ratio = raw_mse / max(ref_mse, 1e-4)
+                gap_ema[idx] = 0.75 * gap_ema[idx] + 0.25 * max(0.02, min(1.5, ratio - 0.55))
 
             if step % 10 == 0:
                 if device.type == "mps" and torch.backends.mps.is_available():
@@ -332,11 +520,27 @@ def train_voice_lora(
                 progress_cb(step, steps, last_loss)
 
         elapsed_sec = round(time.monotonic() - t0, 2)
+        tail_n = max(1, len(pol_losses) // 3)
+        mean_ref_tail = float(np.mean(ref_losses[-tail_n:])) if ref_losses else last_loss
+        mean_pol_tail = float(np.mean(pol_losses[-tail_n:])) if pol_losses else last_loss
+        ref_improvement_pct = (
+            round(((mean_ref_tail - mean_pol_tail) / max(mean_ref_tail, 1e-5)) * 100.0, 2)
+            if use_rl and ref_losses
+            else 0.0
+        )
+        mean_reward = round(float(np.mean(rewards_history[-tail_n:])), 4) if rewards_history else 0.0
+
         meta: dict[str, Any] = {
             "rank": int(rank),
             "alpha": float(alpha),
             "steps": int(steps),
             "learning_rate": float(learning_rate),
+            "training_mode": "rl_advantage_flow" if use_rl else "supervised_flow",
+            "use_rl": bool(use_rl),
+            "kl_beta": float(kl_beta) if use_rl else 0.0,
+            "mean_reward": mean_reward,
+            "ref_improvement_pct": ref_improvement_pct,
+            "avg_clip_quality": round(float(np.mean(clip_priors)), 3),
             "final_loss": round(last_loss, 4),
             "best_loss": round(best_loss if math.isfinite(best_loss) else last_loss, 4),
             "snippet_count": len(prepared),

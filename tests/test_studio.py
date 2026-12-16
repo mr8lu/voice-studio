@@ -76,11 +76,13 @@ class FakeVoiceEngine(VoiceEngine):
         alpha: float = 16.0,
         steps: int = 80,
         learning_rate: float = 1.5e-4,
+        use_rl: bool = True,
+        kl_beta: float = 0.04,
         progress_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         self._fake_loaded = True
         if progress_cb:
-            progress_cb("Training mock LoRA...")
+            progress_cb("Training mock RL-LoRA..." if use_rl else "Training mock LoRA...")
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"MOCK_LORA_WEIGHTS")
@@ -89,6 +91,11 @@ class FakeVoiceEngine(VoiceEngine):
             "alpha": alpha,
             "steps": steps,
             "learning_rate": learning_rate,
+            "training_mode": "rl_advantage_flow" if use_rl else "supervised_flow",
+            "use_rl": use_rl,
+            "kl_beta": kl_beta,
+            "mean_reward": 0.92,
+            "ref_improvement_pct": 18.4,
             "target_suffixes": ["to_q", "to_k", "to_v", "to_out.0"],
             "adapter_count": 4,
             "trainable_params": 1024,
@@ -841,6 +848,175 @@ def test_auto_transcribe_smart_crop_and_take_word_segments(tmp_path: Path) -> No
         segments = tx_resp.json()["transcription"]["segments"]
         assert len(segments) == len(fake_segments)
         assert segments[0]["text"] == "Tonight"
+
+
+def test_sub_limit_kept_intact_and_over_limit_auto_splits_onto_snippets(tmp_path: Path) -> None:
+    from voice_monologue.speech_native import (
+        partition_speech_clips,
+        recommend_reference_crop,
+    )
+
+    multi_sentence_segments = [
+        {"text": "First", "start_sec": 0.5, "end_sec": 1.0},
+        {"text": "sentence", "start_sec": 1.1, "end_sec": 2.0},
+        {"text": "lands", "start_sec": 2.1, "end_sec": 3.2},
+        {"text": "cleanly.", "start_sec": 3.3, "end_sec": 7.5},
+        {"text": "Second", "start_sec": 8.0, "end_sec": 8.7},
+        {"text": "sentence", "start_sec": 8.8, "end_sec": 9.8},
+        {"text": "carries", "start_sec": 9.9, "end_sec": 11.0},
+        {"text": "warmth.", "start_sec": 11.1, "end_sec": 15.6},
+        {"text": "Third", "start_sec": 16.0, "end_sec": 16.8},
+        {"text": "sentence", "start_sec": 16.9, "end_sec": 18.2},
+        {"text": "closes", "start_sec": 18.3, "end_sec": 19.6},
+        {"text": "strong.", "start_sec": 19.7, "end_sec": 23.2},
+    ]
+
+    def _fake_transcribe(
+        audio_path: Path,
+        *,
+        locale: str = "en-US",
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+    ) -> dict[str, Any]:
+        dur, _sr, _ch = inspect_audio(audio_path)
+        active_segs = [s for s in multi_sentence_segments if s["end_sec"] <= dur + 0.5]
+        if not active_segs:
+            active_segs = [{"text": "Short sub limit take.", "start_sec": 0.1, "end_sec": min(dur, 6.0)}]
+        full_txt = " ".join(s["text"] for s in active_segs)
+        return {
+            "text": full_txt,
+            "locale": locale,
+            "duration_sec": dur,
+            "segments": active_segs,
+            "engine": "mock-apple-speechanalyzer",
+            "recommended_crop": recommend_reference_crop(active_segs, dur),
+            "recommended_splits": partition_speech_clips(active_segs, dur, sub_limit_sec=12.5, full_text=full_txt),
+        }
+
+    store = StudioStore(tmp_path / "studio_data")
+    engine = FakeVoiceEngine()
+    app = create_app(store=store, engine=engine, transcribe_fn=_fake_transcribe)
+
+    with TestClient(app) as client:
+        # 1. Sub-limit recording (8.0s <= 12.5s) MUST be kept intact as-is with zero split snippets
+        sub_resp = client.post(
+            "/api/voices",
+            data={"name": "Sub Limit Voice", "ref_text": "", "auto_crop": "true"},
+            files={"audio": ("sub_8s.wav", _make_wav_bytes(8.0), "audio/wav")},
+        )
+        assert sub_resp.status_code == 201
+        sub_body = sub_resp.json()
+        assert sub_body["auto_cropped"] is False
+        assert sub_body["voice"]["original_audio_filename"] is None
+        assert len(sub_body["voice"]["snippets"]) == 0
+        assert 7.9 <= sub_body["voice"]["duration_sec"] <= 8.1
+
+        # Auto-prepare on sub-limit also keeps it intact as-is
+        sub_prep = client.post(f"/api/voices/{sub_body['voice']['id']}/auto-prepare", json={})
+        assert sub_prep.status_code == 200
+        assert sub_prep.json()["cropped"] is False
+        assert len(sub_prep.json()["voice"]["snippets"]) == 0
+
+        # 2. Over-limit recording (24.0s > 12.5s) MUST auto-split into 1 primary + 2 added snippets
+        over_resp = client.post(
+            "/api/voices",
+            data={"name": "Over Limit 80s Tape", "ref_text": "", "auto_crop": "true"},
+            files={"audio": ("over_24s.wav", _make_wav_bytes(24.0), "audio/wav")},
+        )
+        assert over_resp.status_code == 201
+        over_body = over_resp.json()
+        over_voice = over_body["voice"]
+        assert over_body["auto_cropped"] is True
+        assert over_voice["duration_sec"] <= 12.5
+        assert over_voice["original_audio_filename"] is not None
+        assert len(over_voice["snippets"]) == 2
+        assert all(1.0 <= s["duration_sec"] <= 12.5 for s in over_voice["snippets"])
+
+        # 3. Dropping another over-limit recording onto /snippets with auto_split=true appends multiple snippets
+        snip_resp = client.post(
+            f"/api/voices/{over_voice['id']}/snippets",
+            data={"label": "Bonus Tape", "auto_split": "true"},
+            files={"audio": ("bonus_24s.wav", _make_wav_bytes(24.0), "audio/wav")},
+        )
+        assert snip_resp.status_code == 201
+        assert snip_resp.json()["split_count"] == 3
+        assert len(snip_resp.json()["voice"]["snippets"]) == 5
+
+        # 4. Training RL-LoRA automatically trains across all 1 + 5 = 6 clips
+        train_resp = client.post(
+            f"/api/voices/{over_voice['id']}/train-lora",
+            json={"rank": 8, "steps": 40, "use_rl": True, "auto_split_long": True},
+        )
+        assert train_resp.status_code == 202
+        train_job = _wait_job(client, train_resp.json()["job"]["id"])
+        assert train_job["status"] == "completed"
+        adapter = train_job["result"]["lora_adapter"]
+        assert adapter["use_rl"] is True
+        assert adapter["training_mode"] == "rl_advantage_flow"
+        assert adapter["snippet_count"] == 6
+
+
+def test_rl_advantage_flow_lora_training_across_multi_clips(tmp_path: Path) -> None:
+    import torch
+    from torch import nn
+
+    from voice_monologue.lora import compute_clip_quality_reward, train_voice_lora
+
+    class _MiniAttentionBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.to_q = nn.Linear(16, 16)
+            self.to_k = nn.Linear(16, 16)
+            self.to_v = nn.Linear(16, 16)
+            self.to_out = nn.Sequential(nn.Linear(16, 16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = torch.tanh(self.to_q(x) + self.to_k(x) + self.to_v(x))
+            return self.to_out(h)
+
+    class _MockCFM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer = _MiniAttentionBlock()
+
+        def forward(self, inp: torch.Tensor, text: list[str]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            pooled = inp[:, :1600].reshape(inp.shape[0], -1, 16)
+            target = torch.sin(pooled * 2.0)
+            pred = self.transformer(pooled)
+            loss = torch.mean((pred - target) ** 2)
+            return loss, pooled, pred
+
+    clip_a = tmp_path / "clip_a.wav"
+    clip_b = tmp_path / "clip_b.wav"
+    clip_a.write_bytes(_make_wav_bytes(6.0, freq=220.0))
+    clip_b.write_bytes(_make_wav_bytes(7.5, freq=330.0))
+
+    wave_np = np.sin(np.linspace(0, 80.0, 24000 * 6, dtype=np.float32)) * 0.25
+    q_score = compute_clip_quality_reward(wave_np, 24000, "Neon lights shimmer across the coastal highway tonight.")
+    assert 0.55 <= q_score <= 1.35
+
+    out_ckpt = tmp_path / "rl_voice.pt"
+    model = _MockCFM()
+    meta = train_voice_lora(
+        model,
+        [
+            (clip_a, "Neon lights shimmer across the coastal highway tonight."),
+            (clip_b, "Turn the radio dial past midnight and listen closely."),
+        ],
+        output_path=out_ckpt,
+        rank=4,
+        alpha=8.0,
+        steps=18,
+        learning_rate=3e-3,
+        use_rl=True,
+        kl_beta=0.04,
+    )
+    assert out_ckpt.exists()
+    assert meta["use_rl"] is True
+    assert meta["training_mode"] == "rl_advantage_flow"
+    assert meta["snippet_count"] == 2
+    assert meta["adapted_layers"] == 4
+    assert isinstance(meta["mean_reward"], float)
 
 
 
