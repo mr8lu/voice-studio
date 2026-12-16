@@ -43,9 +43,9 @@ class LoRALinear(nn.Module):
         self.scale = float(scale)
 
         device = base.weight.device
-        dtype = base.weight.dtype
-        self.lora_A = nn.Parameter(torch.empty((rank, self.in_features), device=device, dtype=dtype))
-        self.lora_B = nn.Parameter(torch.zeros((self.out_features, rank), device=device, dtype=dtype))
+        # Always keep trainable LoRA A/B weights in float32 so AdamW never underflows on fp16/bf16 backbones
+        self.lora_A = nn.Parameter(torch.empty((rank, self.in_features), device=device, dtype=torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros((self.out_features, rank), device=device, dtype=torch.float32))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         self.dropout = nn.Dropout(p=dropout) if dropout > 0 else nn.Identity()
 
@@ -57,9 +57,9 @@ class LoRALinear(nn.Module):
         out = self.base(x)
         if self.scale == 0.0:
             return out
-        dropped = self.dropout(x)
+        dropped = self.dropout(x).to(dtype=torch.float32)
         delta = (dropped @ self.lora_A.transpose(0, 1)) @ self.lora_B.transpose(0, 1)
-        return out + delta * self.effective_scale
+        return out + (delta * self.effective_scale).to(dtype=out.dtype)
 
 
 def _resolve_parent_and_attr(root: nn.Module, dotted_name: str) -> tuple[nn.Module, str]:
@@ -285,6 +285,8 @@ def _paired_rl_flow_step(
     *,
     clip_reward: float,
     kl_beta: float,
+    precomputed_mel: torch.Tensor | None = None,
+    precomputed_text: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, float, float, float]:
     """Compute paired reference-vs-policy flow matching objective with cosine reward and KL trust-region.
 
@@ -293,6 +295,8 @@ def _paired_rl_flow_step(
     text_batch = [text_item]
 
     if hasattr(cfm_model, "mel_spec") and hasattr(cfm_model, "frac_lengths_mask"):
+        from contextlib import nullcontext
+
         from f5_tts.model.utils import (
             lens_to_mask,
             list_str_to_idx,
@@ -300,17 +304,23 @@ def _paired_rl_flow_step(
             mask_from_frac_lengths,
         )
 
-        with torch.no_grad():
-            mel = cfm_model.mel_spec(wave_batch).permute(0, 2, 1)
+        if precomputed_mel is not None:
+            mel = precomputed_mel
+        else:
+            with torch.no_grad():
+                mel = cfm_model.mel_spec(wave_batch).permute(0, 2, 1)
         batch, seq_len = mel.shape[:2]
         dtype = mel.dtype
         device = mel.device
 
-        vocab_map = getattr(cfm_model, "vocab_char_map", None)
-        if vocab_map is not None:
-            text_tensor = list_str_to_idx(text_batch, vocab_map).to(device)
+        if precomputed_text is not None:
+            text_tensor = precomputed_text
         else:
-            text_tensor = list_str_to_tensor(text_batch).to(device)
+            vocab_map = getattr(cfm_model, "vocab_char_map", None)
+            if vocab_map is not None:
+                text_tensor = list_str_to_idx(text_batch, vocab_map).to(device)
+            else:
+                text_tensor = list_str_to_tensor(text_batch).to(device)
 
         lens = torch.full((batch,), seq_len, device=device)
         mask = lens_to_mask(lens, length=seq_len)
@@ -334,8 +344,13 @@ def _paired_rl_flow_step(
         else:
             drop_text = False
 
+        def _amp_ctx() -> Any:
+            if device.type in ("mps", "cuda"):
+                return torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+            return nullcontext()
+
         # Frozen base reference policy evaluation (pi_ref) on identical flow noise & span mask
-        with torch.no_grad():
+        with torch.no_grad(), _amp_ctx():
             set_lora_scale(transformer, 0.0)
             pred_ref = transformer(
                 x=phi,
@@ -346,22 +361,23 @@ def _paired_rl_flow_step(
                 drop_text=drop_text,
                 mask=mask,
             )
-            target_span = flow[rand_span_mask]
-            ref_span = pred_ref[rand_span_mask]
+            target_span = flow[rand_span_mask].float()
+            ref_span = pred_ref[rand_span_mask].float()
             ref_mse_val = float(F.mse_loss(ref_span, target_span).detach().cpu().item())
 
         # Active adapted policy evaluation (pi_theta)
         set_lora_scale(transformer, 1.0)
-        pred_pol = transformer(
-            x=phi,
-            cond=cond,
-            text=text_tensor,
-            time=time_t,
-            drop_audio_cond=drop_audio_cond,
-            drop_text=drop_text,
-            mask=mask,
-        )
-        pol_span = pred_pol[rand_span_mask]
+        with _amp_ctx():
+            pred_pol = transformer(
+                x=phi,
+                cond=cond,
+                text=text_tensor,
+                time=time_t,
+                drop_audio_cond=drop_audio_cond,
+                drop_text=drop_text,
+                mask=mask,
+            )
+        pol_span = pred_pol[rand_span_mask].float()
         pol_mse = F.mse_loss(pol_span, target_span)
         cos_align = F.cosine_similarity(pol_span, target_span, dim=-1).mean()
         kl_penalty = F.mse_loss(pol_span, ref_span.detach())
@@ -404,6 +420,7 @@ def train_voice_lora(
     use_rl: bool = True,
     kl_beta: float = 0.04,
     progress_cb: Callable[[int, int, float], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Fine-tune lightweight LoRA attention adapters on a voice's clips using Flow-RL or supervised CFM."""
     prepared, total_audio_sec = _load_training_samples(samples, target_sr=target_sr)
@@ -438,6 +455,17 @@ def train_voice_lora(
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
+    precomputed_texts: list[torch.Tensor | None] = [None] * len(prepared)
+    if hasattr(cfm_model, "mel_spec") and hasattr(cfm_model, "frac_lengths_mask"):
+        from f5_tts.model.utils import list_str_to_idx, list_str_to_tensor
+
+        vocab_map = getattr(cfm_model, "vocab_char_map", None)
+        for i, (_w, txt_item, _d, _r) in enumerate(prepared):
+            if vocab_map is not None:
+                precomputed_texts[i] = list_str_to_idx([txt_item], vocab_map).to(device)
+            else:
+                precomputed_texts[i] = list_str_to_tensor([txt_item]).to(device)
+
     cfm_model.train()
     rng = np.random.default_rng(42)
     n_clips = len(prepared)
@@ -450,10 +478,14 @@ def train_voice_lora(
     rewards_history: list[float] = []
     ref_losses: list[float] = []
     pol_losses: list[float] = []
+    completed_steps = 0
     t0 = time.monotonic()
 
     try:
         for step in range(1, steps + 1):
+            if cancel_check is not None and cancel_check():
+                raise RuntimeError("Training cancelled by user.")
+
             if use_rl and n_clips > 1:
                 # UCB + quality-prioritized multi-armed bandit across split clips
                 ucb_bonus = 0.18 * np.sqrt(math.log(step + 1.0) / (visit_counts + 1.0))
@@ -484,6 +516,7 @@ def train_voice_lora(
                     text_item,
                     clip_reward=clip_reward,
                     kl_beta=kl_beta,
+                    precomputed_text=precomputed_texts[idx],
                 )
             else:
                 set_lora_scale(transformer, 1.0)
@@ -493,6 +526,8 @@ def train_voice_lora(
                 ref_mse = raw_mse
 
             if not torch.isfinite(loss):
+                if progress_cb is not None:
+                    progress_cb(step, steps, last_loss)
                 continue
 
             loss.backward()
@@ -500,6 +535,7 @@ def train_voice_lora(
             optimizer.step()
             scheduler.step()
 
+            completed_steps += 1
             last_loss = raw_mse
             best_loss = min(best_loss, last_loss)
             rewards_history.append(step_reward)
@@ -516,7 +552,7 @@ def train_voice_lora(
                 elif device.type == "cuda" and torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-            if progress_cb is not None and (step == 1 or step % 2 == 0 or step == steps):
+            if progress_cb is not None:
                 progress_cb(step, steps, last_loss)
 
         elapsed_sec = round(time.monotonic() - t0, 2)
@@ -533,7 +569,7 @@ def train_voice_lora(
         meta: dict[str, Any] = {
             "rank": int(rank),
             "alpha": float(alpha),
-            "steps": int(steps),
+            "steps": int(completed_steps or steps),
             "learning_rate": float(learning_rate),
             "training_mode": "rl_advantage_flow" if use_rl else "supervised_flow",
             "use_rl": bool(use_rl),

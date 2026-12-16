@@ -60,6 +60,12 @@ export function ScriptStudioView({
     [projects, selectedProjectId],
   );
 
+  const effectiveVoiceId = useMemo(() => {
+    if (!project) return "";
+    if (voices.some((v) => v.id === project.voice_id)) return project.voice_id;
+    return voices.find((v) => v.is_default)?.id ?? voices[0]?.id ?? project.voice_id;
+  }, [project, voices]);
+
   const takesById = useMemo(() => new Map(takes.map((t) => [t.id, t])), [takes]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
@@ -100,8 +106,11 @@ export function ScriptStudioView({
       if (text !== chunk.text) {
         await api.updateChunk(project.id, chunk.id, { text });
       }
+      if (effectiveVoiceId && effectiveVoiceId !== project.voice_id) {
+        await api.updateProject(project.id, { voice_id: effectiveVoiceId });
+      }
       const { job } = await api.generate({
-        voice_id: project.voice_id,
+        voice_id: effectiveVoiceId || project.voice_id,
         text,
         seed: freshSeed ? null : chunk.seed,
         speed: chunk.speed,
@@ -384,7 +393,7 @@ export function ScriptStudioView({
                     name="projectVoice"
                     className="select"
                     style={{ width: "180px", padding: "5px 8px", fontSize: "13px" }}
-                    value={project.voice_id}
+                    value={effectiveVoiceId}
                     onChange={(e) =>
                       void api
                         .updateProject(project.id, { voice_id: e.target.value })

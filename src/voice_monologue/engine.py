@@ -256,6 +256,7 @@ class VoiceEngine:
         use_rl: bool = True,
         kl_beta: float = 0.04,
         progress_cb: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Train a compact LoRA adapter for a single voice using its collected reference snippets."""
         from .lora import remove_lora, train_voice_lora
@@ -294,6 +295,7 @@ class VoiceEngine:
                     use_rl=use_rl,
                     kl_beta=kl_beta,
                     progress_cb=_step_cb,
+                    cancel_check=cancel_check,
                 )
                 self._last_used_at = time.monotonic()
                 return meta

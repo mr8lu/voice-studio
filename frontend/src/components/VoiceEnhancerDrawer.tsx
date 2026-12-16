@@ -42,6 +42,7 @@ export function VoiceEnhancerDrawer({
   // Hardware-calibrated RL-LoRA defaults
   const [loraRank, setLoraRank] = useState<number>(limits.recommended_lora_rank);
   const [loraSteps, setLoraSteps] = useState<number>(limits.recommended_lora_steps);
+  const [stepsDraft, setStepsDraft] = useState<string>(String(limits.recommended_lora_steps));
   const [loraLr, setLoraLr] = useState<number>(0.00015);
   const [useRl, setUseRl] = useState<boolean>(true);
   const [trainingSubmitting, setTrainingSubmitting] = useState(false);
@@ -589,7 +590,11 @@ export function VoiceEnhancerDrawer({
                         max={limits.max_lora_steps}
                         step={5}
                         value={Math.min(limits.max_lora_steps, Math.max(10, loraSteps || 10))}
-                        onChange={(e) => setLoraSteps(Number(e.target.value))}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setLoraSteps(next);
+                          setStepsDraft(String(next));
+                        }}
                       />
                       <input
                         id="prep-steps"
@@ -599,23 +604,24 @@ export function VoiceEnhancerDrawer({
                         step={5}
                         className="input mono"
                         style={{ width: "86px", textAlign: "right", padding: "7px 10px" }}
-                        value={loraSteps}
+                        value={stepsDraft}
                         onChange={(e) => {
                           const raw = e.target.value;
-                          if (raw === "") {
-                            setLoraSteps(0);
-                            return;
-                          }
+                          setStepsDraft(raw);
+                          if (raw.trim() === "") return;
                           const parsed = Math.round(Number(raw));
                           if (!Number.isNaN(parsed)) {
-                            setLoraSteps(Math.min(limits.max_lora_steps, Math.max(0, parsed)));
+                            setLoraSteps(Math.min(limits.max_lora_steps, Math.max(10, parsed)));
                           }
                         }}
-                        onBlur={() =>
-                          setLoraSteps((prev) =>
-                            Math.min(limits.max_lora_steps, Math.max(10, prev || limits.recommended_lora_steps)),
-                          )
-                        }
+                        onBlur={() => {
+                          const parsed = Math.round(Number(stepsDraft));
+                          const clamped = Number.isNaN(parsed) || stepsDraft.trim() === ""
+                            ? loraSteps || limits.recommended_lora_steps
+                            : Math.min(limits.max_lora_steps, Math.max(10, parsed));
+                          setLoraSteps(clamped);
+                          setStepsDraft(String(clamped));
+                        }}
                       />
                     </div>
                   </div>

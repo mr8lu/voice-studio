@@ -48,6 +48,7 @@ export function App() {
   const [selectedTakeId, setSelectedTakeId] = useState<string | null>(null);
   const [quickVoiceId, setQuickVoiceId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [backendOffline, setBackendOffline] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const completedJobsRef = useRef<Set<string>>(new Set());
@@ -59,24 +60,53 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [healthRes, voicesRes, takesRes, projectsRes, jobsRes] = await Promise.all([
+      const [healthRes, voicesRes, takesRes, projectsRes, jobsRes] = await Promise.allSettled([
         api.health(),
         api.listVoices(),
         api.listTakes(),
         api.listProjects(),
         api.listJobs(),
       ]);
-      setEngine(healthRes.engine);
-      if (healthRes.hardware) setHardware(healthRes.hardware);
-      if (healthRes.limits) setLimits(healthRes.limits);
-      if (healthRes.speech) setSpeechStatus(healthRes.speech);
-      setVoices(voicesRes.voices);
-      setTakes(takesRes.takes);
-      setProjects(projectsRes.projects);
-      setJobs(jobsRes.jobs);
-      setSelectedTakeId((prev) => prev ?? takesRes.takes[0]?.id ?? null);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to connect to local Voice Studio backend.");
+
+      let anySucceeded = false;
+      if (healthRes.status === "fulfilled") {
+        anySucceeded = true;
+        setEngine(healthRes.value.engine);
+        if (healthRes.value.hardware) setHardware(healthRes.value.hardware);
+        if (healthRes.value.limits) setLimits(healthRes.value.limits);
+        if (healthRes.value.speech) setSpeechStatus(healthRes.value.speech);
+      }
+      if (voicesRes.status === "fulfilled") {
+        anySucceeded = true;
+        setVoices(voicesRes.value.voices);
+      }
+      if (takesRes.status === "fulfilled") {
+        anySucceeded = true;
+        setTakes(takesRes.value.takes);
+        setSelectedTakeId((prev) => prev ?? takesRes.value.takes[0]?.id ?? null);
+      }
+      if (projectsRes.status === "fulfilled") {
+        anySucceeded = true;
+        setProjects(projectsRes.value.projects);
+      }
+      if (jobsRes.status === "fulfilled") {
+        anySucceeded = true;
+        setJobs(jobsRes.value.jobs);
+      }
+
+      if (anySucceeded) {
+        setBackendOffline((wasOffline) => {
+          if (wasOffline) setErrorMsg(null);
+          return false;
+        });
+      } else {
+        setBackendOffline(true);
+        const reason =
+          healthRes.status === "rejected" && healthRes.reason instanceof Error
+            ? healthRes.reason.message
+            : "Reconnecting to local Voice Studio backend...";
+        setErrorMsg(reason);
+      }
     } finally {
       setLoading(false);
     }
@@ -90,8 +120,24 @@ export function App() {
       .catch(() => {});
   }, [refreshAll]);
 
+  // Auto-reconnect within 2 seconds whenever the backend restarts
+  useEffect(() => {
+    if (!backendOffline) return;
+    const retry = window.setInterval(() => {
+      void refreshAll();
+      void api
+        .prompts()
+        .then((res) => setPrompts(res.prompts))
+        .catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(retry);
+  }, [backendOffline, refreshAll]);
+
   const activeJobs = useMemo(
-    () => jobs.filter((j) => j.status === "queued" || j.status === "running"),
+    () =>
+      jobs
+        .filter((j) => j.status === "queued" || j.status === "running")
+        .sort((a, b) => (a.status === "running" ? 0 : 1) - (b.status === "running" ? 0 : 1)),
     [jobs],
   );
 
@@ -136,6 +182,16 @@ export function App() {
   const handleJobCreated = (job: StudioJob) => {
     setErrorMsg(null);
     setJobs((prev) => [job, ...prev]);
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    try {
+      const res = await api.cancelJob(jobId);
+      setJobs((prev) => prev.map((j) => (j.id === jobId ? res.job : j)));
+      setEngine(res.engine);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to cancel job.");
+    }
   };
 
   const handleUnloadEngine = async () => {
@@ -304,13 +360,22 @@ export function App() {
                 {activeJobs[0].kind === "word_edit"
                   ? "Enhancing Words"
                   : activeJobs[0].kind === "lora_train"
-                    ? "Training Voice LoRA"
+                    ? `Training Voice LoRA${typeof activeJobs[0].meta?.voice_name === "string" ? ` (${activeJobs[0].meta.voice_name})` : ""}`
                     : "Synthesizing"}
               </strong>{" "}
               · {activeJobs[0].message}
               {activeJobs.length > 1 ? ` (+${activeJobs.length - 1} queued)` : ""}
             </div>
-            <span className="mono">{activeJobs[0].elapsed_sec.toFixed(1)}s</span>
+            <div className="row" style={{ gap: "10px" }}>
+              <span className="mono">{activeJobs[0].elapsed_sec.toFixed(1)}s</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleCancelJob(activeJobs[0].id)}
+              >
+                Cancel
+              </button>
+            </div>
           </div>
         )}
 

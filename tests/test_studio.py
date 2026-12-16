@@ -79,8 +79,11 @@ class FakeVoiceEngine(VoiceEngine):
         use_rl: bool = True,
         kl_beta: float = 0.04,
         progress_cb: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         self._fake_loaded = True
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("Training cancelled by user.")
         if progress_cb:
             progress_cb("Training mock RL-LoRA..." if use_rl else "Training mock LoRA...")
         out = Path(output_path)
@@ -1032,6 +1035,51 @@ def test_rl_advantage_flow_lora_training_across_multi_clips(tmp_path: Path) -> N
     assert meta["snippet_count"] == 2
     assert meta["adapted_layers"] == 4
     assert isinstance(meta["mean_reward"], float)
+
+
+def test_job_ordering_cancellation_and_fp16_lora_stability() -> None:
+    import threading
+    import time
+
+    import torch
+    from torch import nn
+
+    from voice_monologue.lora import LoRALinear
+    from voice_monologue.server import JobManager
+
+    # 1. Float16 base Linear keeps float32 LoRA master weights without dtype mismatch
+    base_fp16 = nn.Linear(16, 16).to(dtype=torch.float16)
+    wrapped = LoRALinear(base_fp16, rank=4, alpha=8.0, dropout=0.0, scale=1.0)
+    assert wrapped.lora_A.dtype == torch.float32
+    assert wrapped.lora_B.dtype == torch.float32
+    out = wrapped(torch.randn(2, 5, 16, dtype=torch.float16))
+    assert out.dtype == torch.float16
+
+    # 2. JobManager places running jobs ahead of queued jobs, computes live elapsed_sec, and cancels queued jobs
+    gate = threading.Event()
+    entered = threading.Event()
+    mgr = JobManager(VoiceEngine(idle_timeout_seconds=0.0))
+    try:
+        j1 = mgr.submit("lora_train", {"voice_name": "enhance"}, lambda _cb: (entered.set(), gate.wait(2.0)))
+        assert entered.wait(1.0)
+        time.sleep(0.12)
+        j2 = mgr.submit("lora_train", {"voice_name": "Monologue #1"}, lambda _cb: {"ok": True})
+
+        listed = mgr.list_jobs()
+        assert listed[0]["id"] == j1["id"]
+        assert listed[0]["status"] == "running"
+        assert listed[0]["elapsed_sec"] >= 0.1
+        assert listed[1]["id"] == j2["id"]
+        assert listed[1]["status"] == "queued"
+
+        cancelled = mgr.cancel_job(j2["id"])
+        assert cancelled is not None
+        assert cancelled["status"] == "failed"
+        assert "Cancelled" in cancelled["message"]
+    finally:
+        gate.set()
+        mgr.stop()
+
 
 
 

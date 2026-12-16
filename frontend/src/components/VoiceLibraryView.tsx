@@ -62,6 +62,7 @@ export function VoiceLibraryView({
   const [autoCrop, setAutoCrop] = useState(true);
   const [loraRank, setLoraRank] = useState(limits.recommended_lora_rank);
   const [loraSteps, setLoraSteps] = useState(limits.recommended_lora_steps);
+  const [stepsDraft, setStepsDraft] = useState(String(limits.recommended_lora_steps));
   const loraLr = 0.0001;
 
   // Live Apple Speech preview
@@ -86,6 +87,7 @@ export function VoiceLibraryView({
   useEffect(() => {
     setLoraRank(limits.recommended_lora_rank);
     setLoraSteps(limits.recommended_lora_steps);
+    setStepsDraft(String(limits.recommended_lora_steps));
   }, [limits.recommended_lora_rank, limits.recommended_lora_steps]);
 
   const activePrompt = selectedPromptId ? prompts.find((p) => p.id === selectedPromptId) ?? null : null;
@@ -620,7 +622,11 @@ export function VoiceLibraryView({
                       max={limits.max_lora_steps}
                       step={5}
                       value={Math.min(limits.max_lora_steps, Math.max(10, loraSteps || 10))}
-                      onChange={(e) => setLoraSteps(Number(e.target.value))}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setLoraSteps(next);
+                        setStepsDraft(String(next));
+                      }}
                     />
                     <input
                       id="nv-steps"
@@ -630,23 +636,24 @@ export function VoiceLibraryView({
                       step={5}
                       className="input mono"
                       style={{ width: "86px", textAlign: "right", padding: "7px 10px" }}
-                      value={loraSteps}
+                      value={stepsDraft}
                       onChange={(e) => {
                         const raw = e.target.value;
-                        if (raw === "") {
-                          setLoraSteps(0);
-                          return;
-                        }
+                        setStepsDraft(raw);
+                        if (raw.trim() === "") return;
                         const parsed = Math.round(Number(raw));
                         if (!Number.isNaN(parsed)) {
-                          setLoraSteps(Math.min(limits.max_lora_steps, Math.max(0, parsed)));
+                          setLoraSteps(Math.min(limits.max_lora_steps, Math.max(10, parsed)));
                         }
                       }}
-                      onBlur={() =>
-                        setLoraSteps((prev) =>
-                          Math.min(limits.max_lora_steps, Math.max(10, prev || limits.recommended_lora_steps)),
-                        )
-                      }
+                      onBlur={() => {
+                        const parsed = Math.round(Number(stepsDraft));
+                        const clamped = Number.isNaN(parsed) || stepsDraft.trim() === ""
+                          ? loraSteps || limits.recommended_lora_steps
+                          : Math.min(limits.max_lora_steps, Math.max(10, parsed));
+                        setLoraSteps(clamped);
+                        setStepsDraft(String(clamped));
+                      }}
                     />
                   </div>
                 </div>

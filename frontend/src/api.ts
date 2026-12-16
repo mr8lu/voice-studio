@@ -342,4 +342,8 @@ export const api = {
     `/api/projects/${encodeURIComponent(projectId)}/stitched${cacheBust ? `?v=${encodeURIComponent(cacheBust)}` : ""}`,
 
   listJobs: () => request<{ jobs: StudioJob[]; engine: EngineStatus }>("/api/jobs"),
+  cancelJob: (jobId: string) =>
+    request<{ job: StudioJob; engine: EngineStatus }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+    }),
 };

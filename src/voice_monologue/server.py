@@ -96,7 +96,7 @@ class TrainLoRARequest(BaseModel):
     use_rl: bool = True
     kl_beta: float = Field(default=0.04, ge=0.0, le=0.5)
     auto_split_long: bool = False
-    auto_scale_steps: bool = True
+    auto_scale_steps: bool = False
     locale: str = Field(default="en-US", min_length=2, max_length=24)
 
 
@@ -173,19 +173,32 @@ class JobManager:
     def __init__(self, engine: VoiceEngine) -> None:
         self.engine = engine
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._started_mono: dict[str, float] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
         self._queue: queue.Queue[tuple[str, Callable[[Callable[[str], None]], Any]] | None] = queue.Queue()
         self._stop_event = threading.Event()
         self._worker = threading.Thread(target=self._run_loop, name="voice-studio-worker", daemon=True)
         self._worker.start()
 
+    def _snapshot(self, job: dict[str, Any]) -> dict[str, Any]:
+        snap = dict(job)
+        if snap["status"] == "running":
+            started = self._started_mono.get(snap["id"])
+            if started is not None:
+                snap["elapsed_sec"] = round(max(0.0, time.monotonic() - started), 1)
+        return snap
+
     def submit(
         self,
         kind: str,
         meta: dict[str, Any],
         fn: Callable[[Callable[[str], None]], Any],
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         job_id = f"job_{uuid.uuid4().hex[:10]}"
+        ev = cancel_event or threading.Event()
         job = {
             "id": job_id,
             "kind": kind,
@@ -201,20 +214,45 @@ class JobManager:
         }
         with self._lock:
             self._jobs[job_id] = job
+            self._cancel_events[job_id] = ev
         self._queue.put((job_id, fn))
         return dict(job)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(j) for j in reversed(list(self._jobs.values()))][:40]
+            all_items = [self._snapshot(j) for j in self._jobs.values()]
+        running = [j for j in all_items if j["status"] == "running"]
+        queued = [j for j in all_items if j["status"] == "queued"]
+        done = [j for j in reversed(all_items) if j["status"] not in ("running", "queued")]
+        return (running + queued + done)[:40]
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(job_id)
-            return dict(job) if job else None
+            return self._snapshot(job) if job else None
+
+    def cancel_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return None
+            ev = self._cancel_events.get(job_id)
+            if ev is not None:
+                ev.set()
+            if job["status"] == "queued":
+                job["status"] = "failed"
+                job["message"] = "Cancelled while queued."
+                job["error"] = "Cancelled while queued."
+                job["finished_at"] = _utc_now()
+            elif job["status"] == "running":
+                job["message"] = "Cancelling after current step..."
+            return self._snapshot(job)
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._lock:
+            for ev in self._cancel_events.values():
+                ev.set()
         self._queue.put(None)
         self._worker.join(timeout=2.0)
 
@@ -230,9 +268,14 @@ class JobManager:
                 break
 
             job_id, fn = item
-            started_mono = time.monotonic()
             with self._lock:
                 job = self._jobs[job_id]
+                ev = self._cancel_events.get(job_id)
+                if job["status"] != "queued" or (ev is not None and ev.is_set()):
+                    self._queue.task_done()
+                    continue
+                started_mono = time.monotonic()
+                self._started_mono[job_id] = started_mono
                 job["status"] = "running"
                 job["started_at"] = _utc_now()
                 job["message"] = "Starting..."
@@ -251,7 +294,8 @@ class JobManager:
                     job["result"] = result
                     job["finished_at"] = _utc_now()
                     job["elapsed_sec"] = round(time.monotonic() - started_mono, 1)
-            except (RuntimeError, ValueError, FileNotFoundError, KeyError, OSError) as exc:
+                    self._started_mono.pop(job_id, None)
+            except Exception as exc:
                 logger.exception("Voice Studio job %s failed", job_id)
                 with self._lock:
                     job = self._jobs[job_id]
@@ -260,6 +304,7 @@ class JobManager:
                     job["error"] = str(exc)
                     job["finished_at"] = _utc_now()
                     job["elapsed_sec"] = round(time.monotonic() - started_mono, 1)
+                    self._started_mono.pop(job_id, None)
             finally:
                 self._queue.task_done()
 
@@ -1025,6 +1070,7 @@ def create_app(
             else payload.steps
         )
         lora_filename, lora_out_path = studio_store.allocate_lora_path(voice_id)
+        cancel_ev = threading.Event()
 
         def _work(progress_cb: Callable[[str], None]) -> dict[str, Any]:
             meta = voice_engine.train_lora(
@@ -1037,6 +1083,7 @@ def create_app(
                 use_rl=payload.use_rl,
                 kl_beta=payload.kl_beta,
                 progress_cb=progress_cb,
+                cancel_check=cancel_ev.is_set,
             )
             meta["filename"] = lora_filename
             updated_voice = studio_store.set_voice_lora(voice_id, meta)
@@ -1054,6 +1101,7 @@ def create_app(
                 "auto_split_added": auto_split_added,
             },
             _work,
+            cancel_event=cancel_ev,
         )
         return {"job": job, "voice": voice, "auto_split_added": auto_split_added}
 
@@ -1465,6 +1513,13 @@ def create_app(
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
         job = jobs.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return {"job": job, "engine": voice_engine.status()}
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        job = jobs.cancel_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
         return {"job": job, "engine": voice_engine.status()}
