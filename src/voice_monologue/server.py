@@ -576,9 +576,20 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         samples: list[tuple[Path, str]] = []
+        too_long: list[str] = []
+        too_short: list[str] = []
+        max_clip_sec = StudioStore.MAX_SNIPPET_SEC
+        min_clip_sec = StudioStore.MIN_SNIPPET_SEC
+
         if payload.include_primary:
             try:
-                samples.append((studio_store.get_voice_audio_path(voice_id), voice["ref_text"]))
+                primary_path = studio_store.get_voice_audio_path(voice_id)
+                dur = float(voice.get("duration_sec") or inspect_audio(primary_path)[0])
+                if dur > max_clip_sec:
+                    too_long.append(f"Primary reference ({dur:.1f}s)")
+                elif dur < min_clip_sec:
+                    too_short.append(f"Primary reference ({dur:.1f}s)")
+                samples.append((primary_path, voice["ref_text"]))
             except FileNotFoundError:
                 pass
 
@@ -588,6 +599,11 @@ def create_app(
                 continue
             try:
                 p = studio_store.get_voice_snippet_audio_path(voice_id, snip["id"])
+                dur = float(snip.get("duration_sec") or inspect_audio(p)[0])
+                if dur > max_clip_sec:
+                    too_long.append(f"Snippet '{snip['label']}' ({dur:.1f}s)")
+                elif dur < min_clip_sec:
+                    too_short.append(f"Snippet '{snip['label']}' ({dur:.1f}s)")
                 samples.append((p, snip["text"]))
             except (KeyError, FileNotFoundError):
                 continue
@@ -596,6 +612,19 @@ def create_app(
             raise HTTPException(
                 status_code=400,
                 detail="At least one audio sample with a transcript is required for LoRA training.",
+            )
+        if too_long:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Clips over {max_clip_sec:.1f}s cannot be used for LoRA training: {', '.join(too_long)}. "
+                    "Keep every clip in the 6-12s sweet spot (use 'Clean & Crop' on the primary clip or remove overly long snippets)."
+                ),
+            )
+        if too_short:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Clips under {min_clip_sec:.1f}s cannot be used for LoRA training: {', '.join(too_short)}.",
             )
 
         lora_filename, lora_out_path = studio_store.allocate_lora_path(voice_id)

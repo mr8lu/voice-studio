@@ -196,17 +196,20 @@ def apply_lora_checkpoint(
     return meta
 
 
+MIN_LORA_CLIP_SEC = 1.0
+MAX_LORA_CLIP_SEC = 12.5
+
+
 def _load_training_samples(
     samples: list[tuple[Path, str]],
     target_sr: int = 24000,
-    max_clip_sec: float = 15.0,
+    max_clip_sec: float = MAX_LORA_CLIP_SEC,
 ) -> tuple[list[tuple[torch.Tensor, str, float]], float]:
-    """Load and normalize (audio_tensor, pinyin_text, duration_sec) tuples for LoRA training."""
+    """Load and validate (audio_tensor, pinyin_text, duration_sec) tuples for LoRA training."""
     from f5_tts.model.utils import convert_char_to_pinyin
 
     prepared: list[tuple[torch.Tensor, str, float]] = []
     total_sec = 0.0
-    max_samples = int(max_clip_sec * target_sr)
 
     for audio_path, raw_text in samples:
         clean_text = raw_text.strip()
@@ -217,14 +220,21 @@ def _load_training_samples(
             data = np.mean(data, axis=1, dtype=np.float32)
         if int(sr) != target_sr:
             data = _resample_linear(data, int(sr), target_sr)
-        if len(data) < int(0.4 * target_sr):
-            continue
-        if len(data) > max_samples:
-            data = data[:max_samples]
+        dur = len(data) / target_sr
+        if dur < MIN_LORA_CLIP_SEC:
+            raise ValueError(
+                f"Clip '{audio_path.name}' is too short ({dur:.2f}s). "
+                f"LoRA training requires clips between {MIN_LORA_CLIP_SEC:.0f}s and {max_clip_sec:.1f}s (ideal: 6-12s)."
+            )
+        if dur > max_clip_sec:
+            raise ValueError(
+                f"Clip '{audio_path.name}' is too long ({dur:.2f}s). "
+                f"LoRA training requires clips <= {max_clip_sec:.1f}s (ideal: 6-12s) for accurate alignment - "
+                "crop it in 'Clean & Crop' or split into shorter 6-12s snippets."
+            )
         rms = float(np.sqrt(np.mean(data**2)))
         if rms > 1e-6:
             data = np.clip(data * min(0.1 / rms, 5.0), -0.95, 0.95)
-        dur = len(data) / target_sr
         total_sec += dur
         pinyin_text = convert_char_to_pinyin([clean_text])[0]
         prepared.append((torch.from_numpy(data.astype(np.float32)), pinyin_text, dur))
@@ -312,7 +322,13 @@ def train_voice_lora(
             last_loss = float(loss.detach().cpu().item())
             best_loss = min(best_loss, last_loss)
 
-            if progress_cb is not None and (step == 1 or step % 4 == 0 or step == steps):
+            if step % 10 == 0:
+                if device.type == "mps" and torch.backends.mps.is_available():
+                    torch.mps.empty_cache()
+                elif device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            if progress_cb is not None and (step == 1 or step % 2 == 0 or step == steps):
                 progress_cb(step, steps, last_loss)
 
         elapsed_sec = round(time.monotonic() - t0, 2)

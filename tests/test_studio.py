@@ -593,3 +593,85 @@ def test_voice_enhancer_snippets_lora_and_converter_api(tmp_path: Path) -> None:
         assert dl.status_code == 200
         assert "attachment" in dl.headers.get("content-disposition", "")
 
+
+def test_engine_status_is_lock_free_during_busy_lock() -> None:
+    import threading
+
+    from voice_monologue.engine import VoiceEngine
+
+    engine = VoiceEngine()
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with engine._lock:
+            engine._busy = True
+            acquired.set()
+            release.wait(timeout=5.0)
+            engine._busy = False
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    assert acquired.wait(timeout=2.0)
+
+    try:
+        t0 = time.monotonic()
+        status = engine.status()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25, f"status() blocked for {elapsed:.2f}s while _lock was held"
+        assert status["busy"] is True
+        assert engine.unload() is False
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+
+
+def test_clip_length_guardrails_for_snippets_and_lora(tmp_path: Path) -> None:
+    store = StudioStore(tmp_path / "studio_data")
+    engine = FakeVoiceEngine()
+    app = create_app(store=store, engine=engine)
+
+    with TestClient(app) as client:
+        # Primary voice is 15.0s (over the 12.5s LoRA cap)
+        create_resp = client.post(
+            "/api/voices",
+            data={"name": "Long Voice", "ref_text": "Long sample transcript."},
+            files={"audio": ("long.wav", _make_wav_bytes(15.0), "audio/wav")},
+        )
+        assert create_resp.status_code == 201
+        vid = create_resp.json()["voice"]["id"]
+
+        # Adding a >12.5s snippet must be rejected with HTTP 400
+        long_snip = client.post(
+            f"/api/voices/{vid}/snippets",
+            data={"label": "Too long", "text": "Way too long for a single snippet."},
+            files={"audio": ("huge.wav", _make_wav_bytes(18.0), "audio/wav")},
+        )
+        assert long_snip.status_code == 400
+        assert "12.5s" in long_snip.json()["detail"]
+
+        # Starting LoRA with the 15.0s primary clip included must be rejected fast (HTTP 400)
+        bad_train = client.post(
+            f"/api/voices/{vid}/train-lora",
+            json={"rank": 4, "alpha": 8.0, "steps": 20, "include_primary": True},
+        )
+        assert bad_train.status_code == 400
+        assert "12.5s" in bad_train.json()["detail"]
+
+        # Adding a valid 8.0s snippet and training without the oversized primary clip succeeds
+        good_snip = client.post(
+            f"/api/voices/{vid}/snippets",
+            data={"label": "Clean 8s", "text": "Keep your voice steady and clear."},
+            files={"audio": ("good.wav", _make_wav_bytes(8.0), "audio/wav")},
+        )
+        assert good_snip.status_code == 201
+
+        ok_train = client.post(
+            f"/api/voices/{vid}/train-lora",
+            json={"rank": 4, "alpha": 8.0, "steps": 20, "include_primary": False},
+        )
+        assert ok_train.status_code == 202
+        job = _wait_job(client, ok_train.json()["job"]["id"])
+        assert job["status"] == "completed"
+
+

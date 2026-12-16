@@ -12,6 +12,31 @@ import { WaveformEditor, formatSec } from "./WaveformEditor";
 
 type EnhancerTab = "dsp" | "snippets" | "lora";
 
+const MIN_LORA_CLIP_SEC = 1.0;
+const MAX_LORA_CLIP_SEC = 12.5;
+
+function readAudioFileDuration(file: Blob): Promise<number | null> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const audio = new Audio();
+    const cleanup = () => {
+      URL.revokeObjectURL(url);
+      audio.src = "";
+    };
+    audio.preload = "metadata";
+    audio.onloadedmetadata = () => {
+      const dur = Number.isFinite(audio.duration) ? audio.duration : null;
+      cleanup();
+      resolve(dur);
+    };
+    audio.onerror = () => {
+      cleanup();
+      resolve(null);
+    };
+    audio.src = url;
+  });
+}
+
 interface VoiceEnhancerDrawerProps {
   voice: VoiceProfile;
   prompts: RecordingPrompt[];
@@ -64,6 +89,7 @@ export function VoiceEnhancerDrawer({
   const [snippetLabel, setSnippetLabel] = useState<string>("");
   const [snippetText, setSnippetText] = useState<string>(prompts[1]?.text ?? prompts[0]?.text ?? "");
   const [snippetFile, setSnippetFile] = useState<File | null>(null);
+  const [snippetFileDuration, setSnippetFileDuration] = useState<number | null>(null);
   const [snippetDragOver, setSnippetDragOver] = useState<boolean>(false);
   const [uploadingSnippet, setUploadingSnippet] = useState<boolean>(false);
   const snippetInputRef = useRef<HTMLInputElement | null>(null);
@@ -74,6 +100,7 @@ export function VoiceEnhancerDrawer({
   const [recLevel, setRecLevel] = useState<number>(0);
   const [recElapsed, setRecElapsed] = useState<number>(0);
   const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
+  const [recordedDuration, setRecordedDuration] = useState<number | null>(null);
   const [recordedUrl, setRecordedUrl] = useState<string | null>(null);
 
   // LoRA training state
@@ -137,37 +164,70 @@ export function VoiceEnhancerDrawer({
     };
   }, [recordedUrl]);
 
+  useEffect(() => {
+    if (!snippetFile) {
+      setSnippetFileDuration(null);
+      return;
+    }
+    let alive = true;
+    void readAudioFileDuration(snippetFile).then((dur) => {
+      if (alive) setSnippetFileDuration(dur);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [snippetFile]);
+
   // Duration quality readout
   const selectedDuration = cropRegion
     ? Math.max(0, cropRegion.end_sec - cropRegion.start_sec)
     : voice.duration_sec;
 
   const durationQuality = useMemo(() => {
-    if (selectedDuration >= 6.0 && selectedDuration <= 11.5) {
+    if (selectedDuration >= 6.0 && selectedDuration <= 12.0) {
       return {
         tone: "tag-success",
-        label: `Ideal F5-TTS sweet spot (${formatSec(selectedDuration)})`,
+        label: `Ideal 6-12s sweet spot (${formatSec(selectedDuration)})`,
       };
     }
     if (selectedDuration < 6.0) {
       return {
         tone: "tag-warning",
-        label: `Short (${formatSec(selectedDuration)}) - ideal is 6-11s; add snippets or merge`,
+        label: `Short (${formatSec(selectedDuration)}) - ideal is 6-12s; add snippets or merge`,
       };
     }
     return {
       tone: "tag-warning",
-      label: `Long (${formatSec(selectedDuration)}) - drag on waveform to crop 6-11s`,
+      label: `Long (${formatSec(selectedDuration)}) - crop to 6-12s for LoRA & best cloning`,
     };
   }, [selectedDuration]);
 
-  // Total collected audio for LoRA training
+  // Total collected audio and length validation for LoRA training
   const totalTrainingSec = useMemo(() => {
     const snippetsSum = voice.snippets.reduce((acc, s) => acc + s.duration_sec, 0);
     return (loraIncludePrimary ? voice.duration_sec : 0) + snippetsSum;
   }, [voice.duration_sec, voice.snippets, loraIncludePrimary]);
 
   const totalTrainingClips = (loraIncludePrimary ? 1 : 0) + voice.snippets.length;
+
+  const oversizedTrainingClips = useMemo(() => {
+    const bad: { label: string; duration: number; isPrimary: boolean }[] = [];
+    if (loraIncludePrimary && voice.duration_sec > MAX_LORA_CLIP_SEC) {
+      bad.push({ label: "Primary reference clip", duration: voice.duration_sec, isPrimary: true });
+    }
+    for (const s of voice.snippets) {
+      if (s.duration_sec > MAX_LORA_CLIP_SEC) {
+        bad.push({ label: `Snippet "${s.label}"`, duration: s.duration_sec, isPrimary: false });
+      }
+    }
+    return bad;
+  }, [loraIncludePrimary, voice.duration_sec, voice.snippets]);
+
+  const activeSnippetDraftDuration = snippetMode === "record" ? recordedDuration : snippetFileDuration;
+  const snippetDraftTooLong =
+    activeSnippetDraftDuration !== null && activeSnippetDraftDuration > MAX_LORA_CLIP_SEC;
+  const snippetDraftTooShort =
+    activeSnippetDraftDuration !== null && activeSnippetDraftDuration < MIN_LORA_CLIP_SEC;
 
   const handleApplyDsp = async () => {
     setApplyingDsp(true);
@@ -237,10 +297,11 @@ export function VoiceEnhancerDrawer({
     const rec = recorderRef.current;
     if (!rec) return;
     try {
-      const { blob } = await rec.stop();
+      const { blob, durationSec } = await rec.stop();
       setRecording(false);
       setRecLevel(0);
       setRecordedBlob(blob);
+      setRecordedDuration(durationSec);
       setRecordedUrl(URL.createObjectURL(blob));
     } catch (err) {
       onError(err instanceof Error ? err.message : "Could not stop recording.");
@@ -264,6 +325,16 @@ export function VoiceEnhancerDrawer({
       onError(snippetMode === "record" ? "Record a clip first." : "Drop or select an audio file (.m4a, .wav, etc.).");
       return;
     }
+    if (snippetDraftTooLong && activeSnippetDraftDuration !== null) {
+      onError(
+        `Clip is ${formatSec(activeSnippetDraftDuration)}. Keep snippets <= ${MAX_LORA_CLIP_SEC}s (ideal: 6-12s) for clean LoRA & F5-TTS alignment.`,
+      );
+      return;
+    }
+    if (snippetDraftTooShort && activeSnippetDraftDuration !== null) {
+      onError(`Clip is too short (${formatSec(activeSnippetDraftDuration)}). Record at least 6-12s.`);
+      return;
+    }
     setUploadingSnippet(true);
     setNotice(null);
     try {
@@ -274,7 +345,9 @@ export function VoiceEnhancerDrawer({
       const res = await api.addVoiceSnippet(voice.id, form);
       setSnippetLabel("");
       setSnippetFile(null);
+      setSnippetFileDuration(null);
       setRecordedBlob(null);
+      setRecordedDuration(null);
       if (recordedUrl) {
         URL.revokeObjectURL(recordedUrl);
         setRecordedUrl(null);
@@ -872,8 +945,10 @@ export function VoiceEnhancerDrawer({
                     />
                     <div className="dropzone-title">
                       {snippetFile
-                        ? `Selected: ${snippetFile.name}`
-                        : "Drop an iPhone Voice Memo (.m4a) or audio clip here"}
+                        ? `Selected: ${snippetFile.name}${
+                            snippetFileDuration !== null ? ` (${formatSec(snippetFileDuration)})` : ""
+                          }`
+                        : "Drop an iPhone Voice Memo (.m4a) or audio clip here (6-12s ideal, max 12.5s)"}
                     </div>
                     <div className="dropzone-hint">
                       Auto-converts .m4a, .caf, .aac, .mp3, .flac, .wav to 24 kHz mono WAV via macOS afconvert
@@ -883,7 +958,7 @@ export function VoiceEnhancerDrawer({
                   <div className="card-subtle stack">
                     <div className="row-between">
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                        Pick a calibration line or enter your own below:
+                        Pick a calibration line (aim for 6-12s, max 12.5s):
                       </span>
                       <div className="row">
                         {prompts.map((p) => (
@@ -921,7 +996,13 @@ export function VoiceEnhancerDrawer({
                         </button>
                       )}
                       <span className="mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                        {recording ? "Recording..." : recordedBlob ? "Clip ready" : "Idle"}
+                        {recording
+                          ? recElapsed > MAX_LORA_CLIP_SEC
+                            ? "Over 12.5s limit - stop & keep clips 6-12s"
+                            : "Recording..."
+                          : recordedBlob && recordedDuration !== null
+                            ? `Clip ready (${formatSec(recordedDuration)})`
+                            : "Idle"}
                       </span>
                     </div>
 
@@ -930,6 +1011,16 @@ export function VoiceEnhancerDrawer({
                     </div>
 
                     {recordedUrl && <audio controls src={recordedUrl} style={{ width: "100%", height: "32px" }} />}
+                  </div>
+                )}
+
+                {snippetDraftTooLong && activeSnippetDraftDuration !== null && (
+                  <div className="banner banner-error" role="alert">
+                    <span>
+                      <strong>Clip too long ({formatSec(activeSnippetDraftDuration)}):</strong> Snippets must be{" "}
+                      <strong>&le; 12.5s</strong> (ideal: 6-12s) so LoRA training aligns accurately without slowing down
+                      or drifting. Trim or split longer recordings into 6-12s clips first.
+                    </span>
                   </div>
                 )}
 
@@ -947,9 +1038,13 @@ export function VoiceEnhancerDrawer({
 
                 <div className="row-between">
                   <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                    Snippets stay strictly local inside studio_data/.
+                    Ideal snippet length: 6-12s (max 12.5s). Stays local in studio_data/.
                   </span>
-                  <button type="submit" className="btn btn-primary btn-sm" disabled={uploadingSnippet}>
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={uploadingSnippet || snippetDraftTooLong || snippetDraftTooShort}
+                  >
                     {uploadingSnippet ? "Converting & Saving..." : "+ Add Snippet to Bank"}
                   </button>
                 </div>
@@ -1138,24 +1233,44 @@ export function VoiceEnhancerDrawer({
                   </div>
                 </div>
 
+                {oversizedTrainingClips.length > 0 && (
+                  <div className="banner banner-error" role="alert">
+                    <div>
+                      <strong>Clip length check failed (max 12.5s, ideal 6-12s):</strong>{" "}
+                      {oversizedTrainingClips.map((c) => `${c.label} (${formatSec(c.duration)})`).join(", ")}. Overly
+                      long clips hurt LoRA alignment and slow down training.
+                    </div>
+                    {oversizedTrainingClips.some((c) => c.isPrimary) && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setTab("dsp")}
+                      >
+                        Crop Primary -&gt;
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <label className="row" style={{ fontSize: "13px", cursor: "pointer" }}>
                   <input
                     type="checkbox"
                     checked={loraIncludePrimary}
                     onChange={(e) => setLoraIncludePrimary(e.target.checked)}
                   />
-                  Include primary reference clip ({formatSec(voice.duration_sec)}) alongside all {voice.snippets.length}{" "}
-                  snippets
+                  Include primary reference clip ({formatSec(voice.duration_sec)}
+                  {voice.duration_sec > MAX_LORA_CLIP_SEC ? " - over 12.5s limit, crop or uncheck" : ""}) alongside all{" "}
+                  {voice.snippets.length} snippets
                 </label>
 
                 <div className="row-between">
                   <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                    Runs locally on your GPU/CPU. Base F5-TTS weights stay untouched.
+                    Runs locally on your GPU/CPU. Every clip must be 1-12.5s (6-12s ideal).
                   </span>
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={isBusy || totalTrainingClips === 0}
+                    disabled={isBusy || totalTrainingClips === 0 || oversizedTrainingClips.length > 0}
                     onClick={() => void handleTrainLora()}
                   >
                     {activeLoraJob

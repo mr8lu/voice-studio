@@ -109,19 +109,23 @@ class VoiceEngine:
         return self._busy
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
-            idle_sec = None
-            if self._last_used_at is not None and self._tts is not None:
-                idle_sec = round(max(0.0, time.monotonic() - self._last_used_at), 1)
-            return {
-                "model": self.model_name,
-                "loaded": self._tts is not None,
-                "busy": self._busy,
-                "device": self._loaded_device or self.requested_device or "auto",
-                "idle_seconds": idle_sec,
-                "idle_timeout_seconds": self.idle_timeout_seconds,
-                "active_lora": Path(self._active_lora_path).name if self._active_lora_path else None,
-            }
+        # Lock-free atomic attribute reads so /api/jobs and /api/health stay
+        # responsive while long-running synthesis or LoRA training holds _lock.
+        tts = self._tts
+        last_used_at = self._last_used_at
+        active_lora_path = self._active_lora_path
+        idle_sec = None
+        if last_used_at is not None and tts is not None:
+            idle_sec = round(max(0.0, time.monotonic() - last_used_at), 1)
+        return {
+            "model": self.model_name,
+            "loaded": tts is not None,
+            "busy": self._busy,
+            "device": self._loaded_device or self.requested_device or "auto",
+            "idle_seconds": idle_sec,
+            "idle_timeout_seconds": self.idle_timeout_seconds,
+            "active_lora": Path(active_lora_path).name if active_lora_path else None,
+        }
 
     def ensure_loaded(self, progress_cb: Callable[[str], None] | None = None) -> Any:
         with self._lock:
@@ -176,7 +180,9 @@ class VoiceEngine:
 
     def unload(self) -> bool:
         """Unload model weights and release MPS/CUDA/Python memory."""
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
             if self._busy:
                 return False
             if self._tts is None:
@@ -197,16 +203,17 @@ class VoiceEngine:
             except (ImportError, RuntimeError) as exc:
                 logger.debug("Skipping accelerator cache cleanup: %s", exc)
             return True
+        finally:
+            self._lock.release()
 
     def maybe_unload_if_idle(self) -> bool:
-        with self._lock:
-            if self._tts is None or self._busy or self.idle_timeout_seconds <= 0:
-                return False
-            if self._last_used_at is None:
-                return False
-            if (time.monotonic() - self._last_used_at) >= self.idle_timeout_seconds:
-                return self.unload()
+        if self._tts is None or self._busy or self.idle_timeout_seconds <= 0:
             return False
+        if self._last_used_at is None:
+            return False
+        if (time.monotonic() - self._last_used_at) >= self.idle_timeout_seconds:
+            return self.unload()
+        return False
 
     def train_lora(
         self,
@@ -235,8 +242,10 @@ class VoiceEngine:
                     progress_cb(f"Training LoRA adapter (rank {rank}, {steps} steps)...")
 
                 def _step_cb(step: int, total: int, loss_val: float) -> None:
+                    msg = f"LoRA training step {step}/{total} (loss {loss_val:.4f})..."
+                    logger.info(msg)
                     if progress_cb:
-                        progress_cb(f"LoRA training step {step}/{total} (loss {loss_val:.4f})...")
+                        progress_cb(msg)
 
                 meta = train_voice_lora(
                     tts.ema_model,
