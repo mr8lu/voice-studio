@@ -63,7 +63,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Audit dependency changes against GitHub Advisory Database
-        uses: actions/dependency-review-action@v4
+        uses: actions/dependency-review-action@v5
         with:
           fail-on-severity: moderate
 
